@@ -126,7 +126,7 @@ def console_image(frame, width=846):
     # ---- нажатые кнопки ----
     shade = Image.new("L", (w, h), 0)
     marks = ImageDraw.Draw(shade)
-    for bit, x, y, radius in ((1, 82, 0, 6.7), (2, -82, 0, 6.7), (4, 0, -23.2, 2.4)):
+    for bit, x, y, radius in ((1, 82, 0, 5.9), (2, -82, 0, 5.9), (4, 0, -23.2, 1.7)):
         if frame.buttons & bit:
             px, py = (x - LEFT) * PPM, (TOP - y) * PPM
             r = radius * PPM
