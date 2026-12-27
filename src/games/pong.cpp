@@ -1,224 +1,192 @@
 #include "games.h"
+#include "gfx.h"
 #include <math.h>
 
 // ============================================================
-//  PONG — одномерный пинг-понг со "шпингалетом"
+//  ПОНГ — настоящий, во весь экран (2 игрока)
 // ============================================================
-//  Держишь кнопку — шпингалет оттягивается и копит энергию
-//  (визуально: от твоего края наливается полоска). Отпустил —
-//  он резко выстреливает вперёд на длину заряда и так же быстро
-//  уходит обратно. Мяч отбивается ТОЛЬКО на выбросе: попал —
-//  мяч улетает тем быстрее, чем больше был заряд. Не успел —
-//  гол. Промахнулся зарядом — шпингалет надо копить заново.
+//  Держишь кнопку — ракетка едет вверх, отпустил — вниз, с разгоном:
+//  удержать её на месте можно только частыми нажатиями. Край ракетки
+//  отбивает круче, движущаяся ракетка подкручивает. Каждый удар
+//  ускоряет мяч. Пропустил — мяч вылетает из экрана в твой рукав
+//  ленты и взрывается у самой кнопки.
+//
+//  Заменяет сразу два прежних понга: одномерный со "шпингалетом"
+//  и клеточный 4x4 — там было не угадать, куда летит мяч.
 
-void Paddle::reset() {
-  phase = PaddlePhase::Idle;
-  charge = 0;
-  ext = 0;
-  lastStrike = 0;
-}
+namespace {
 
-void Paddle::update(float dt, bool held, bool released) {
-  switch (phase) {
-    case PaddlePhase::Idle:
-      if (held) { phase = PaddlePhase::Charging; charge = 0; ext = 0; }
-      break;
+const int   AW = OLED_WIDTH, AH = Gfx::H, AY = Gfx::TOP;
+const float PAD_H = 13.0f, PAD_V = 100.0f, PAD_X = 4.0f;
+const float BALL0 = 66.0f, BALL_UP = 1.09f, BALL_MAX = 190.0f;
+const int   GOALS = 5;
 
-    case PaddlePhase::Charging:
-      charge += PONG_CHARGE_RATE * dt;
-      if (charge > PONG_PADDLE_MAX) charge = PONG_PADDLE_MAX;
-      if (released || !held) {
-        lastStrike = charge;
-        phase = PaddlePhase::Strike;
-        ext = 0;
-      }
-      break;
+const Note T_PONG[] = { {523, 90}, {0, 60}, {523, 90}, {784, 140}, {0, 80}, {659, 90}, {523, 180} };
+const MusicTrack MUSIC = makeTrack(T_PONG);
 
-    case PaddlePhase::Strike:
-      ext += PONG_STRIKE_SPEED * dt;
-      if (ext >= charge) { ext = charge; phase = PaddlePhase::Return; }
-      break;
-
-    case PaddlePhase::Return:
-      ext -= PONG_RETURN_SPEED * dt;
-      if (ext <= 0) { ext = 0; charge = 0; phase = PaddlePhase::Idle; }
-      break;
+class PongGame : public Game {
+public:
+  const char* name() const override { return "ПОНГ"; }
+  const char* id() const override { return "pong"; }
+  const uint16_t* icon() const override { return ICON_PONG; }
+  const char* hint() const override { return "ДЕРЖИ - ВВЕРХ ОТПУСТИ - ВНИЗ"; }
+  Color theme() const override { return rgb(0, 255, 200); }
+  bool  fullCanvas() const override { return true; }
+  const MusicTrack* music() const override { return &MUSIC; }
+  RuleText rules() const override {
+    static const char* L[] = {
+      "ДЕРЖИШЬ - ВВЕРХ",
+      "ОТПУСТИЛ - ВНИЗ",
+      "КРАЙ БЬЕТ КРУЧЕ",
+      "МЯЧ ВСЕ БЫСТРЕЕ",
+      "МАТЧ ДО 5 ГОЛОВ",
+    };
+    return { L, (uint8_t)(sizeof(L) / sizeof(L[0])) };
   }
-}
 
-void PongGame::reset() {
-  m.reset();
-  newRally(millis());
-  rally = 0;
-}
+  void reset() override { m.target = GOALS; m.reset(); y[0] = y[1] = (AH - PAD_H) / 2; serve(gameMillis(), random(2) ? 1 : -1); }
 
-void PongGame::newRally(uint32_t now) {
-  pad[0].reset();
-  pad[1].reset();
-  ball = LED_COUNT / 2.0f;
-  vel = 0;
-  rally = 0;
-  serveAt = now + 900;
-  lastStep[0] = lastStep[1] = -1;
-}
+  void update(const Inputs& in, Ctx& c) override {
+    if (!m.playing()) {
+      if (m.tick(c.now)) serve(c.now, m.winner == 1 ? 1 : -1);
+      else {
+        drawCelebration(c, m.winner, m.over());
+        oled(c);
+        return;
+      }
+    }
+    const bool held[2] = { in.p1.held, in.p2.held };
+    for (int p = 0; p < 2; p++) {
+      float want = held[p] ? -PAD_V : PAD_V;
+      v[p] += (want - v[p]) * (1.0f - expf(-11.0f * c.dt));
+      y[p] += v[p] * c.dt;
+      if (y[p] < 1)               { y[p] = 1;               v[p] = 0; }
+      if (y[p] > AH - 1 - PAD_H)  { y[p] = AH - 1 - PAD_H;  v[p] = 0; }
+    }
+    if (c.now < serveAt) { render(c); oled(c); return; }
 
-void PongGame::update(const Inputs& in, Ctx& c) {
-  if (!m.playing()) {
-    if (m.tick(c.now)) {
-      newRally(c.now);
-    } else {
-      drawCelebration(c, m.winner, m.over());
+    if (goalAt) {                              // мяч летит по рукаву пропустившего
+      if (c.now - goalAt > 520) {
+        const Path& arm = loser == 1 ? ARM_P1 : ARM_P2;
+        c.fx.burst(0, rgb(255, 150, 0), 12, 18.0f, &arm);
+        c.out.sfx(Sfx::Explode);
+        goalAt = 0;
+        int scorer = 3 - loser;
+        serveDir = scorer == 1 ? 1 : -1;
+        m.winRound(scorer, c.now, c);
+      }
+      render(c);
       oled(c);
       return;
     }
-  }
 
-  const BtnState* btn[2] = { &in.p1, &in.p2 };
+    bx += vx * c.dt;
+    by += vy * c.dt;
+    if (by < 2 && vy < 0)      { by = 2;      vy = -vy; c.out.tone(330, 14); }
+    if (by > AH - 3 && vy > 0) { by = AH - 3; vy = -vy; c.out.tone(330, 14); }
 
-  // ---- шпингалеты ----
-  for (int p = 0; p < 2; p++) {
-    PaddlePhase before = pad[p].phase;
-    // held || pressed: короткий тап между кадрами тоже должен дёрнуть шпингалет
-    pad[p].update(c.dt, btn[p]->held || btn[p]->pressed, btn[p]->released);
-
-    // звук: каждый накопленный пиксель энергии — на полтона выше
-    if (pad[p].phase == PaddlePhase::Charging) {
-      int step = (int)pad[p].charge;
-      if (step != lastStep[p]) {
-        lastStep[p] = step;
-        c.out.tone((uint16_t)(360 + step * 115), 45);
-      }
-    } else {
-      lastStep[p] = -1;
-    }
-    if (before == PaddlePhase::Charging && pad[p].phase == PaddlePhase::Strike) {
-      c.out.sfx(Sfx::Twang);
-      c.fx.jet(p == 0 ? 0.0f : LED_COUNT - 1.0f, p == 0 ? 1 : -1,
-               p == 0 ? COL_P1 : COL_P2, 3, 24.0f);
-    }
-  }
-
-  // ---- подача ----
-  if (serveAt) {
-    if (c.now >= serveAt) {
-      serveAt = 0;
-      vel = (random(2) ? 1.0f : -1.0f) * PONG_BALL_MIN;
-      c.out.sfx(Sfx::Beep);
+    tryHit(1, vx < 0 && bx <= PAD_X + 3, c);
+    tryHit(0, vx > 0 && bx >= AW - 1 - PAD_X - 3, c);
+    if (bx < -2 || bx > AW + 2) {
+      loser = bx < 0 ? 2 : 1;
+      goalAt = c.now;
+      c.out.slide(700, 180, 480);
+      c.out.buzz(90);
     }
     render(c);
     oled(c);
-    return;
   }
 
-  // ---- мяч ----
-  ball += vel * c.dt;
+private:
+  Match    m;
+  float    y[2] = {17, 17}, v[2] = {0, 0};      // верх ракетки; 0 зелёный справа, 1 синий слева
+  float    bx = 64, by = 24, vx = 0, vy = 0, speed = BALL0;
+  int      rally = 0, loser = 0, serveDir = 1;
+  uint32_t serveAt = 0, goalAt = 0, hitUntil[2] = {0, 0};
 
-  if (vel < 0) {
-    if (pad[0].striking() && ball <= pad[0].ext) {
-      float k = pad[0].lastStrike / PONG_PADDLE_MAX;
-      float speed = PONG_BALL_MIN + (PONG_BALL_MAX - PONG_BALL_MIN) * k;
-      rally++;
-      vel = speed * (1.0f + rally * 0.015f);
-      ball = pad[0].ext + 0.15f;
-      c.out.tone((uint16_t)(500 + speed * 45), 40);
-      c.fx.burst(ball, COL_P1, 4, 12.0f);
-      c.out.buzz(25);
-    } else if (ball < -0.5f) {
-      c.fx.flash(COL_P2, 200);
-      m.winRound(2, c.now, c);
-    }
-  } else if (vel > 0) {
-    if (pad[1].striking() && ball >= (LED_COUNT - 1.0f) - pad[1].ext) {
-      float k = pad[1].lastStrike / PONG_PADDLE_MAX;
-      float speed = PONG_BALL_MIN + (PONG_BALL_MAX - PONG_BALL_MIN) * k;
-      rally++;
-      vel = -speed * (1.0f + rally * 0.015f);
-      ball = (LED_COUNT - 1.0f) - pad[1].ext - 0.15f;
-      c.out.tone((uint16_t)(500 + speed * 45), 40);
-      c.fx.burst(ball, COL_P2, 4, 12.0f);
-      c.out.buzz(25);
-    } else if (ball > LED_COUNT - 0.5f) {
-      c.fx.flash(COL_P1, 200);
-      m.winRound(1, c.now, c);
-    }
+  void serve(uint32_t now, int dir) {
+    bx = AW / 2;
+    by = AH / 2 + (float)random(-8, 9);
+    speed = BALL0;
+    float a = (float)random(-60, 61) / 100.0f;
+    vx = dir * speed * cosf(a);
+    vy = speed * sinf(a);
+    rally = 0;
+    goalAt = 0;
+    serveAt = now + 1000;
   }
 
-  render(c);
-  oled(c);
-}
+  void tryHit(int p, bool reach, Ctx& c) {
+    if (!reach) return;
+    float off = (by - (y[p] + PAD_H / 2)) / (PAD_H / 2);
+    if (fabsf(off) > 1.25f) return;
+    float edge = p == 1 ? PAD_X + 3 : AW - 1 - PAD_X - 3;
+    if ((p == 1 && bx < edge - 5) || (p == 0 && bx > edge + 5)) return;     // уже за ракеткой
+    rally++;
+    speed *= BALL_UP;
+    if (speed > BALL_MAX) speed = BALL_MAX;
+    float a = off * 0.85f + v[p] / PAD_V * 0.18f;
+    vx = (p == 1 ? 1 : -1) * speed * cosf(a);
+    vy = speed * sinf(a);
+    bx = edge;
+    hitUntil[p] = c.now + 120;
+    c.out.tone((uint16_t)(420 + rally * 28), 28);
+    c.out.buzz(18);
+    c.fx.spark(7.0f, -14.0f, p == 0 ? COL_P1 : COL_P2, 0.35f, p == 0 ? &ARM_P1 : &ARM_P2);
+  }
 
-void PongGame::render(Ctx& c) {
-  LedStrip& L = c.leds;
-  L.clear();
-
-  for (int p = 0; p < 2; p++) {
-    Color base = (p == 0) ? COL_P1 : COL_P2;
-    const Paddle& pd = pad[p];
-
-    if (pd.phase == PaddlePhase::Charging) {
-      // накопленная энергия: полоска от края, чем больше — тем ярче
-      int n = (int)ceilf(pd.charge);
-      for (int k = 0; k < n; k++) {
-        int idx = (p == 0) ? k : (LED_COUNT - 1 - k);
-        uint8_t b = (uint8_t)(40 + (180 * (k + 1)) / (n > 0 ? n : 1));
-        L.set(idx, colScale(base, b));
-      }
-      if (pd.charge >= PONG_PADDLE_MAX - 0.05f) {
-        // заряд полный — край мигает белым
-        uint8_t pulse = sin8((uint8_t)(c.now / 2));
-        L.set(p == 0 ? 0 : LED_COUNT - 1, colScale(rgb(255, 255, 255), pulse));
-      }
-    } else if (pd.ext > 0) {
-      int n = (int)ceilf(pd.ext);
-      bool hot = (pd.phase == PaddlePhase::Strike);
-      for (int k = 0; k < n; k++) {
-        int idx = (p == 0) ? k : (LED_COUNT - 1 - k);
-        L.set(idx, hot ? colLerp(base, rgb(255, 255, 255), 90) : colScale(base, 60));
-      }
-      if (hot) L.addAA(p == 0 ? pd.ext : (LED_COUNT - 1.0f) - pd.ext, rgb(255, 255, 255));
+  void render(Ctx& c) {
+    LedStrip& L = c.leds;
+    L.clear();
+    // матрица: крайние колонки — ракетки, белое — мяч
+    for (int p = 0; p < 2; p++) {
+      Color col = p == 0 ? COL_P1 : COL_P2;
+      int gx = p == 0 ? MATRIX_COL0 + 3 : MATRIX_COL0;
+      float cy = (y[p] + PAD_H / 2) / AH * 4 - 0.5f;
+      if (cy < 0) cy = 0;
+      if (cy > 3) cy = 3;
+      L.addAAXY(gx, cy, c.now < hitUntil[p] ? rgb(255, 255, 255) : col);
+      const Path& arm = p == 0 ? ARM_P1 : ARM_P2;
+      float lit = (speed - BALL0) / (BALL_MAX - BALL0) * arm.len;
+      for (int i = 0; i < arm.len; i++)
+        L.set(arm, i, i < lit ? colLerp(colScale(col, 90), rgb(200, 60, 0), (uint8_t)(i * 30)) : colScale(col, 7));
+      for (int k = 0; k < m.score[p]; k++) L.set(arm, k, col);
+    }
+    if (goalAt) {
+      const Path& arm = loser == 1 ? ARM_P1 : ARM_P2;
+      float t = (c.now - goalAt) / 520.0f * 8.0f;
+      L.addAA(arm, 7.5f - t, rgb(255, 255, 255));
+      L.addAA(arm, 8.5f - t, rgb(120, 60, 0));
     } else {
-      L.set(p == 0 ? 0 : LED_COUNT - 1, colScale(base, 26));
+      Gfx::minimap(L, bx, by, AW, AH, c.now < serveAt ? colScale(COL_BALL, sin8((uint8_t)(c.now / 2))) : COL_BALL);
     }
   }
 
-  // мяч: шлейф позади + яркая голова
-  if (serveAt) {
-    uint8_t pulse = sin8((uint8_t)(c.now / 2));
-    L.addAA(ball, colScale(rgb(255, 255, 255), (uint8_t)(60 + pulse / 2)));
-  } else {
-    float dirSign = (vel > 0) ? -1.0f : 1.0f;
-    L.addAA(ball + dirSign * 1.0f, rgb(50, 50, 60));
-    L.addAA(ball, rgb(255, 255, 255));
-  }
-}
-
-void PongGame::oled(Ctx& c) {
-  char b1[6], b2[6], s1[16], s2[16], foot[32];
-  snprintf(b1, sizeof b1, "%d", m.score[0]);
-  snprintf(b2, sizeof b2, "%d", m.score[1]);
-
-  for (int p = 0; p < 2; p++) {
-    char* dst = (p == 0) ? s1 : s2;
-    switch (pad[p].phase) {
-      case PaddlePhase::Charging: snprintf(dst, 16, "ТЯНИ %d", (int)pad[p].charge); break;
-      case PaddlePhase::Strike:   strcpy(dst, "УДАР!"); break;
-      case PaddlePhase::Return:   strcpy(dst, "ВОЗВРАТ"); break;
-      default:                    strcpy(dst, "ГОТОВ"); break;
+  void oled(Ctx& c) {
+    if (!c.dpy.ready()) return;
+    Adafruit_SSD1306& g = c.dpy.gfx();
+    c.dpy.clear();
+    if (m.over()) c.dpy.textCentered(2, m.winner == 1 ? "ЗЕЛЕНЫЙ ЧЕМПИОН" : "СИНИЙ ЧЕМПИОН", 1);
+    else {
+      char s[8];
+      snprintf(s, sizeof s, "%d", m.score[1]);
+      c.dpy.text(38, 0, s, 2);
+      snprintf(s, sizeof s, "%d", m.score[0]);
+      c.dpy.text(80, 0, s, 2);
+      c.dpy.textCentered(4, ":", 1);
     }
+    g.drawFastHLine(0, AY, AW, SSD1306_WHITE);
+    g.drawFastHLine(0, OLED_HEIGHT - 1, AW, SSD1306_WHITE);
+    for (int yy = AY + 3; yy < OLED_HEIGHT; yy += 6) g.drawFastVLine(AW / 2, yy, 3, SSD1306_WHITE);
+    g.fillRect((int)PAD_X - 2, AY + (int)lroundf(y[1]), 4, (int)PAD_H, SSD1306_WHITE);
+    g.fillRect(AW - 1 - (int)PAD_X - 1, AY + (int)lroundf(y[0]), 4, (int)PAD_H, SSD1306_WHITE);
+    if (!goalAt && (c.now >= serveAt || ((c.now / 100) & 1)))
+      g.fillRect((int)lroundf(bx) - 2, AY + (int)lroundf(by) - 2, 4, 4, SSD1306_WHITE);
+    c.dpy.flush();
   }
+};
 
-  Panel l, r;
-  int bar1 = (int)((pad[0].charge / PONG_PADDLE_MAX) * 100.0f);
-  int bar2 = (int)((pad[1].charge / PONG_PADDLE_MAX) * 100.0f);
-  // Зелёный (winner=1) — справа, синий (winner=2) — слева.
-  l.name = "СИНИЙ";   l.big = b2; l.sub = s2; l.bar = bar2; l.active = (m.winner == 2);
-  r.name = "ЗЕЛЕНЫЙ"; r.big = b1; r.sub = s1; r.bar = bar1; r.active = (m.winner == 1);
+PongGame s_game;
+}  // namespace
 
-  const char* f = foot;
-  if (m.over())        f = (m.winner == 1) ? "ЗЕЛЕНЫЙ ПОБЕДИЛ" : "СИНИЙ ПОБЕДИЛ";
-  else if (m.winner)   f = "ГОЛ!";
-  else if (serveAt)    f = "ПРИГОТОВЬСЯ...";
-  else                 snprintf(foot, sizeof foot, "РОЗЫГРЫШ %d", rally);
-
-  drawMatchOled(c, name(), m, l, r, f);
-}
+Game* gamePong() { return &s_game; }

@@ -112,6 +112,9 @@ public:
   // Полный холст: стен нет, игре принадлежат все физические светодиоды.
   void    setFullCanvas(bool on);
   bool    fullCanvas() const { return _full; }
+  // Общая яркость 0..255 (из настроек) и сколько тока взял последний кадр.
+  void     setLevel(uint8_t level) { _level = level; }
+  uint16_t lastMa() const { return _lastMa; }
 
   // Совместимость со старым кодом
   Color rgb(uint8_t r, uint8_t g, uint8_t b) const { return ::rgb(r, g, b); }
@@ -127,11 +130,16 @@ private:
 
   void paintWalls();                      // залить стены их цветом (обычный режим)
   void rawPixel(int physical, Color c);   // напрямую в ленту, мимо карты
+  // Цвет -> три значения ШИМ: гамма и яркость в 16 битах. Ненулевой цвет
+  // никогда не гаснет в ноль и на самых тусклых ступенях не меняет оттенок.
+  void pwm(Color c, uint16_t limit, uint8_t out[3]) const;
   void rawFill(Color c);
 
   Color   _buf[LED_PHYSICAL_COUNT];            // физический кадр
   Color   _wall = 0;                           // цвет стен
   bool    _full = false;                       // полный холст (без стен)
+  uint8_t _level = 80;                         // общая яркость
+  uint16_t _lastMa = 0;
   uint8_t _phys2log[LED_PHYSICAL_COUNT];       // физический -> логический (или NO_LOGICAL)
   Adafruit_NeoPixel _strip{LED_PHYSICAL_COUNT, PIN_LED, NEO_GRB + NEO_KHZ800};
 };
@@ -151,8 +159,14 @@ public:
   // целый кадр 1 КиБ на 400 кГц — это ~25 мс, за которые можно
   // прозевать короткое нажатие.
   void flush();
-  // Один кусок передачи (~3 мс). Звать в каждом проходе loop().
+  // Один кусок передачи (до ~3 мс). Звать в каждом проходе loop().
+  // Уходят только байты, отличающиеся от того, что уже на стекле.
   void pump();
+  // Пора ли рисовать новый кадр. Рисовать чаще, чем он уйдёт, — зря жечь
+  // процессор (у ESP32-C3 нет аппаратной плавающей точки).
+  bool ready() const;
+  void setPower(bool on);                 // погасить/зажечь стекло
+  void setContrast(uint8_t c);
   // Вывод немедленно и целиком (заставки, экраны диагностики).
   void flushNow();
   bool busy() const { return _txLeft > 0; }
@@ -176,9 +190,11 @@ private:
 
   // Копия кадра на время передачи: игра тем временем рисует следующий.
   uint8_t  _tx[FRAME_BYTES];
+  uint8_t  _shown[FRAME_BYTES];            // что сейчас на стекле
   uint16_t _txPos = 0;
   uint16_t _txLeft = 0;
-  bool     _txHeaderSent = false;
+  bool     _power = true;
+  void     command(const uint8_t* c, uint8_t n);
 };
 
 // ============================================================
@@ -239,6 +255,8 @@ public:
   // Банк звуков текущей игры: переопределяет часть эффектов sfx().
   // nullptr — стандартный набор.
   void setBank(const SfxBank* b) { _bank = b; }
+  void setVolume(uint8_t v) { _volume = v > 2 ? 2 : v; if (!_volume) silence(); }
+  void setVibro(bool on) { _vibroOnFlag = on; }
 
   // ---- фоновая музыка: второй логический канал на том же бузере ----
   // Мотив играет (один раз или по кругу), пока не идёт эффект:
@@ -276,6 +294,8 @@ private:
   uint16_t _slideFrom = 0, _slideTo = 0;
 
   const SfxBank* _bank = nullptr;
+  uint8_t  _volume = 2;
+  bool     _vibroOnFlag = true;
 
   // Музыка
   const MusicTrack* _track = nullptr;

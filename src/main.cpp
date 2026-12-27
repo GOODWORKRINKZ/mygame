@@ -1,8 +1,10 @@
 #include <Arduino.h>
 #include "esp_system.h"
+#include "esp_sleep.h"
 #include "config.h"
 #include "hardware.h"
 #include "fx.h"
+#include "gfx.h"
 #include "ui.h"
 #include "game.h"
 #include "games.h"
@@ -12,12 +14,13 @@
 // ============================================================
 //  LED ARCADE — точка входа
 // ============================================================
-//  Устройство живёт в четырёх состояниях:
-//    Boot — заставка при включении;
-//    Menu — выбор игры (зелёная/синяя листают, MENU открывает "как играть");
-//    Help — экран "как играть" (зелёная/синяя листают текст, MENU стартует
-//           игру, удержание MENU — назад в меню);
-//    Play — идёт игра (MENU выходит, удержание MENU перезапускает).
+//  Состояния:
+//    Menu    — карусель игр. Зелёная — дальше, синяя — назад, обе сразу —
+//              следующий раздел, MENU — играть, удержание MENU — правила.
+//    Help    — "как играть". Само показывается только перед первым запуском.
+//    Play    — идёт игра. MENU — пауза.
+//    Pause   — сцена замерла. Зелёная — дальше, синяя — заново, MENU — выход.
+//    Attract — витрина в простое; дальше гаснет экран, потом глубокий сон.
 //
 //  Кадр фиксированный (FRAME_MS). Фронты кнопок ловит прерывание и
 //  складывает в очередь; каждый проход loop() разбирает её и
@@ -32,18 +35,21 @@ Fx          fx;
 Button      btnP1, btnP2, btnMenu;
 GameManager manager;
 
-enum class AppState : uint8_t { Boot, Menu, Help, Play };
-static AppState state = AppState::Boot;
+enum class AppState : uint8_t { Menu, Help, Play, Pause, Attract };
+static AppState state = AppState::Menu;
 
 static uint32_t lastFrame = 0;
-static uint32_t lastInput = 0;      // для "заставки" в простое
+static uint32_t lastInput = 0;      // для витрины и сна
 static bool     menuLongUsed = false;
 static uint8_t  helpPage = 0;       // текущая страница экрана "как играть"
+static uint32_t resumeAt = 0;       // снятие с паузы: игра оживёт в этот момент
+static int      slideDx = 0;        // карточка меню въезжает сбоку
 
 // ---- защёлки фронтов между кадрами ----
 struct Latch {
   bool     pressed = false;
   bool     released = false;
+  bool     swallow = false;         // нажатие, сделанное для меню, игре не отдаём
   uint32_t lastHeld = 0;
   uint32_t pressedAt = 0;
 };
@@ -61,37 +67,45 @@ static void fillBtn(BtnState& s, Button& b, Latch& l) {
   s.held       = b.held();
   s.heldMs     = b.heldMs();
   s.lastHeldMs = l.lastHeld;
-  s.pressedAt  = l.pressedAt;
+  s.pressedAt  = gameTime(l.pressedAt);
   l.pressed = l.released = false;
+  if (l.swallow) {
+    if (!s.held) l.swallow = false;
+    s.pressed = s.released = s.held = false;
+    s.heldMs = 0;
+  }
 }
 
-static void playBootAnimation();
-static void enterMenu();
-static void enterHelp();
-static void enterPlay();
-static void previewLeds(Ctx& c, Game* g, bool allowIdle);
-static void updateMenu(const Inputs& in, Ctx& c);
-static void updateHelp(const Inputs& in, Ctx& c);
-static void runDiagnostics();
+// Кнопка, нажатая в меню или на паузе, в игру не "протекает", пока её не отпустят.
+static void swallowButtons() {
+  latchP1.swallow = btnP1.held();
+  latchP2.swallow = btnP2.held();
+  latchP1.pressed = latchP1.released = latchP2.pressed = latchP2.released = false;
+}
+
+static void applySettings() {
+  const Settings& s = store.settings();
+  leds.setLevel(LED_LEVELS[s.light]);
+  out.setVolume(s.volume);
+  out.setVibro(s.vibro);
+}
+
+void runDiagnostics();
 static void runButtonTest();
+static void playBootAnimation();
 
 // ============================================================
 //  setup
 // ============================================================
 void setup() {
   Serial.begin(115200);
-  delay(200);
 
   LOG_I("BOOT", "===== LED ARCADE =====");
   LOG_I("BOOT", "ESP32-C3 @%u MHz, flash %u, heap %u",
-        ESP.getCpuFreqMHz(), ESP.getFlashChipSize(), ESP.getFreeHeap());
+        (unsigned)ESP.getCpuFreqMHz(), (unsigned)ESP.getFlashChipSize(), (unsigned)ESP.getFreeHeap());
   LOG_I("BOOT", "pins: LED=%d I2C=%d/%d BTN=%d/%d/%d BUZZ=%d VIBRO=%d",
         PIN_LED, PIN_OLED_SDA, PIN_OLED_SCL,
         PIN_BTN_P1, PIN_BTN_P2, PIN_BTN_MENU, PIN_BUZZER, PIN_VIBRO);
-
-  LOG_I("BOOT", "field: physical=%d logical=%d walls=%d middle=[%d..%d]",
-        LED_PHYSICAL_COUNT, LED_COUNT, LED_PHYSICAL_COUNT - LED_COUNT,
-        MIDDLE_LO, MIDDLE_HI);
 
   randomSeed(esp_random());
 
@@ -99,6 +113,7 @@ void setup() {
   dpy.begin();
   out.begin();
   store.begin();
+  applySettings();
   fx.reset();
 
   btnP1.begin(PIN_BTN_P1);
@@ -111,55 +126,53 @@ void setup() {
   runDiagnostics();
 #endif
 
+  // консоль помнит, во что играли в прошлый раз
+  manager.select(store.get("last", 0));
+
   playBootAnimation();
-  enterMenu();
-  lastFrame = millis();
-  LOG_I("BOOT", "ready, %d games", manager.count());
+  leds.setFullCanvas(true);
+  out.music(&MUSIC_MENU);
+  lastInput = lastFrame = millis();
+  LOG_I("BOOT", "ready in %lu ms, %d games", (unsigned long)millis(), manager.count());
 }
 
 // ============================================================
-//  Заставка при включении
+//  Заставка: заряды бегут от обеих кнопок, сталкиваются в матрице,
+//  буквы логотипа съезжаются вместе с ними. ~1.2 с, раньше было ~6.
 // ============================================================
 static void playBootAnimation() {
+  leds.setFullCanvas(true);
   out.sfx(Sfx::Fanfare);
-
-  // Комета с радужным хвостом пробегает ленту три раза.
-  const uint8_t TAIL = 8;
-  for (int pass = 0; pass < 3; pass++) {
-    for (int i = -TAIL; i < LED_COUNT; i++) {
-      leds.clear();
-      for (int k = 0; k < TAIL; k++) {
-        int p = i - k;
-        if (p < 0 || p >= LED_COUNT) continue;
-        uint8_t v = (uint8_t)(35 + (220 * (TAIL - k)) / TAIL);
-        leds.set(p, colHsv((uint8_t)(i * 6 + k * 12), 255, v));
-      }
-      leds.show();
-      out.update();
-      uint8_t prog = (uint8_t)(((pass * LED_COUNT + i + TAIL) * 100) / (3 * LED_COUNT));
-      Ui::bootFrame(dpy, 0, prog);
-      delay(16);
-    }
+  for (int f = 0; f <= 12; f++) {
+    leds.fade(150);
+    float p = f * 0.75f;
+    leds.addAA(ARM_P1, p, COL_P1);
+    leds.addAA(ARM_P2, p, COL_P2);
+    leds.show();
+    Ui::logo(dpy, f);
+    out.update();
+    delay(6);
   }
-
-  leds.fillAll(rgb(0, 90, 30));
-  leds.show();
-  Ui::bootFrame(dpy, 1, 100);
-  delay(600);
-
-  leds.clear();
-  leds.show();
-  Ui::bootFrame(dpy, 2, 100);
-  delay(1400);
+  for (int f = 0; f < 26; f++) {
+    leds.fade(215);
+    if (f == 0) leds.fill(CORE, rgb(255, 255, 255));
+    for (int k = 0; k < 2; k++) {
+      leds.addAA(RING, RING_GATE_P1 + f * 0.5f, colScale(COL_P1, (uint8_t)(250 - f * 9)));
+      leds.addAA(RING, RING_GATE_P2 + f * 0.5f, colScale(COL_P2, (uint8_t)(250 - f * 9)));
+    }
+    leds.show();
+    out.update();
+    delay(16);
+  }
 }
 
 // ============================================================
-//  Диагностика ленты (доступна из меню долгим нажатием MENU)
+//  Диагностика ленты (НАСТРОЙКИ -> ТЕСТ ЖЕЛЕЗА)
 // ============================================================
-static void runDiagnostics() {
+void runDiagnostics() {
   LOG_I("DIAG", "strip diagnostics start");
   out.musicStop();
-  char l1[26], l2[26];
+  char l1[48], l2[48];
   snprintf(l1, sizeof l1, "ФИЗ %d  ИГРА %d", LED_PHYSICAL_COUNT, LED_COUNT);
   snprintf(l2, sizeof l2, "СТЕНЫ %d", LED_PHYSICAL_COUNT - LED_COUNT);
 
@@ -258,12 +271,12 @@ static void runButtonTest() {
       dpy.gfx().drawFastHLine(0, 15, OLED_WIDTH, SSD1306_WHITE);
       bool raw[3] = { r1, r2, rm };
       for (int i = 0; i < 3; i++) {
-        char line[26];
+        char line[48];
         snprintf(line, sizeof line, "%-4s %s N%-3lu %4luМС", nm[i],
                  raw[i] ? "НАЖ" : "---", (unsigned long)cnt[i], (unsigned long)lastDur[i]);
         dpy.text(2, 18 + i * 9, line, 1);
       }
-      char mm[26];
+      char mm[48];
       uint32_t gl = btnP1.holdGlitches() + btnP2.holdGlitches();
       if (minDown == 9999) snprintf(mm, sizeof mm, "НАЖ = НОГА НА GND");
       else snprintf(mm, sizeof mm, "МИН %lu/%luМС РАЗРЫВ %lu",
@@ -289,14 +302,17 @@ static void runButtonTest() {
 //  Переходы между состояниями
 // ============================================================
 static void enterMenu() {
+  gamePause(false);
   state = AppState::Menu;
   fx.reset();
   out.silence();
   out.setBank(nullptr);
   out.music(&MUSIC_MENU);
-  leds.setFullCanvas(false);
+  applySettings();
+  leds.setFullCanvas(true);
+  dpy.setPower(true);
+  dpy.setContrast(0xCF);
   lastInput = millis();
-  LOG_I("APP", "menu, cursor on %s", manager.now()->name());
 }
 
 static void enterHelp() {
@@ -307,74 +323,152 @@ static void enterHelp() {
   // на экране правил звучит заставка выбранной игры — так её можно "послушать"
   out.setBank(manager.now()->sounds());
   out.music(manager.now()->music());
-  leds.setFullCanvas(false);
   lastInput = millis();
-  LOG_I("APP", "help for %s", manager.now()->name());
 }
 
 static void enterPlay() {
+  Game* g = manager.now();
   state = AppState::Play;
+  gamePause(false);
   fx.reset();
-  leds.resetWall();          // меню подкрашивает стены — возвращаем как было
-  leds.setFullCanvas(manager.now()->fullCanvas());
-  out.setBank(manager.now()->sounds());
-  out.music(manager.now()->music());
+  swallowButtons();
+  leds.resetWall();
+  leds.setFullCanvas(g->fullCanvas());
+  out.silence();
+  out.setBank(g->sounds());
+  out.music(g->music(), g->musicLoops());
+  store.markSeen(g->id());
+  store.put("last", manager.index());
+  randomSeed(esp_random());
   manager.resetCurrent();
-  LOG_I("APP", "start %s (%dP)", manager.now()->name(), manager.now()->players());
+  LOG_I("APP", "start %s", g->id());
+}
+
+static void enterPause() {
+  state = AppState::Pause;
+  gamePause(true);
+  resumeAt = 0;
+  out.silence();
+  out.sfx(Sfx::Back);
 }
 
 // ============================================================
-//  Лента: превью выбранной игры (общее для меню и экрана "как играть")
+//  Лента в меню: рисунок зависит от раздела, цвет — от игры
 // ============================================================
-static void previewLeds(Ctx& c, Game* g, bool allowIdle) {
-  bool idle = allowIdle && (c.now - lastInput) > 15000;
-  c.leds.clear();
-  if (idle) {
-    // режим "витрины" — радуга и по полю, и по стенам
-    Bg::rainbow(c.leds, c.now, 30, 70);
-    c.leds.setWall(colHsv((uint8_t)((c.now * 30) / 1000), 255, 40));
-  } else {
-    // стены дышат цветом выбранной игры — видно, что курсор двигается
-    c.leds.setWall(colScale(g->theme(), (uint8_t)(14 + sin8((uint8_t)(c.now / 8)) / 8)));
-    Color th = g->theme();
-    Bg::comet(c.leds, c.now, th, 1400, 8);
-    // сколько игроков: 1 или 2 ярких пикселя по краям
-    c.leds.add(0, colScale(COL_P1, 160));
-    if (g->players() == 2) c.leds.add(LED_COUNT - 1, colScale(COL_P2, 160));
+static void previewLeds(Ctx& c, Game* g) {
+  LedStrip& L = c.leds;
+  Color th = g->theme();
+  L.fade(214);
+  float t = (float)(c.now % 1500) / 1500.0f;
+  switch (g->category()) {
+    case Cat::Versus: {
+      // два заряда летят навстречу и сталкиваются в центре
+      float p = t * 11.0f;
+      if (p < 8) { L.addAA(ARM_P1, p, COL_P1); L.addAA(ARM_P2, p, COL_P2); }
+      else if (p < 9.2f) L.fill(CORE, th);
+      else {
+        int k = (int)((p - 9.2f) * 2.5f);
+        for (int s = -1; s <= 1; s += 2) {
+          L.add(RING, RING_GATE_P1 + s * k, colScale(th, 90));
+          L.add(RING, RING_GATE_P2 + s * k, colScale(th, 90));
+        }
+      }
+      break;
+    }
+    case Cat::Solo: {
+      // заряд от зелёной кнопки закручивается по кольцу и гаснет в сердцевине
+      float p = t * 30.0f;
+      if (p < 8)       L.addAA(ARM_P1, p, th);
+      else if (p < 20) L.addAA(RING, RING_GATE_P1 + p - 8, th);
+      else if (p < 28) L.addAA(ARM_P2, 27.5f - p, th);
+      L.fill(CORE, colScale(th, (uint8_t)(20 + sin8((uint8_t)(c.now / 8)) / 4)));
+      break;
+    }
+    case Cat::Coop: {
+      // два цвета кружат вместе, рукава дышат
+      float p = t * RING.len;
+      L.addAA(RING, p, COL_P1);
+      L.addAA(RING, p + RING.len / 2.0f, COL_P2);
+      uint8_t b = (uint8_t)(8 + sin8((uint8_t)(c.now / 9)) / 7);
+      L.fill(ARM_P1, colScale(COL_P1, b));
+      L.fill(ARM_P2, colScale(COL_P2, b));
+      break;
+    }
+    default:
+      L.fill(CORE, colScale(rgb(255, 255, 255), (uint8_t)(20 + sin8((uint8_t)(c.now / 10)) / 5)));
+      break;
+  }
+}
+
+static const char* catLabel(Cat k) {
+  switch (k) {
+    case Cat::Versus: return "ДВОЕ";
+    case Cat::Solo:   return "ОДИН";
+    case Cat::Coop:   return "КООП";
+    default:          return "ЕЩЕ";
   }
 }
 
 // ============================================================
-//  Меню выбора игры
+//  Карусель
 // ============================================================
 static void updateMenu(const Inputs& in, Ctx& c) {
-  Game* g = manager.now();
-  previewLeds(c, g, true);
+  static uint32_t movedAt = 0;
+  static int      movedFrom = 0;
+  bool both = (in.p1.pressed && btnP2.held()) || (in.p2.pressed && btnP1.held());
+  if (both) {
+    // пальцы не попадают в один кадр: шаг от первой кнопки отменяем, иначе
+    // с крайней карточки "следующий раздел" уводит не туда или возвращает назад
+    if (millis() - movedAt <= 130) manager.select(movedFrom);
+    manager.nextCategory();
+    slideDx = OLED_WIDTH;
+    out.sfx(Sfx::Select);
+  } else {
+    int step = 0;
+    if (btnP1.repeat(in.p1.pressed) && !btnP2.held()) step = 1;
+    if (btnP2.repeat(in.p2.pressed) && !btnP1.held()) step = -1;
+    if (step) {
+      movedFrom = manager.index();
+      movedAt = millis();
+      if (step > 0) manager.next(); else manager.prev();
+      slideDx = step * 60;
+      out.sfx(Sfx::Click);
+    }
+  }
+  slideDx = slideDx * 5 / 8;
 
-  // ---- OLED: список ----
-  char foot[26];
-  snprintf(foot, sizeof foot, "МЕНЮ=ИГРАТЬ  УДЕРЖ=ТЕСТ");
-  Ui::menuFrame(c.dpy, "ВЫБОР ИГРЫ", manager.names(), manager.playerCounts(),
-                manager.count(), manager.index(), foot);
+  Game* g = manager.now();
+  previewLeds(c, g);
+
+  char stat[48] = "";
+  if (g->category() == Cat::Versus) {
+    snprintf(stat, sizeof stat, "С %d : %d З", store.wins(2), store.wins(1));
+  } else if (g->recordUnit()) {
+    int b = store.best(g->id());
+    if (b > 0) snprintf(stat, sizeof stat, "РЕКОРД %d%s", b, g->recordUnit());
+  }
+  Ui::Card card;
+  card.name = g->name();
+  card.icon = g->icon();
+  card.cat = catLabel(g->category());
+  card.index = manager.indexInCategory();
+  card.count = manager.countInCategory();
+  card.hint = g->hint();
+  card.stat = stat;
+  Ui::card(c.dpy, card, slideDx, c.now);
 }
 
 // ============================================================
-//  Экран "как играть" — описание игры перед стартом.
-//  Листается кнопками P1/P2 (той же парой, что и в меню), MENU
-//  запускает саму игру, долгое нажатие MENU — назад в меню.
+//  Экран "как играть"
 // ============================================================
 static const uint8_t HELP_LINES_PER_PAGE = 4;
 
 static void updateHelp(const Inputs& in, Ctx& c) {
   Game* g = manager.now();
-  previewLeds(c, g, false);
+  previewLeds(c, g);
 
   RuleText rt = g->rules();
-  uint8_t pageCount = 1;
-  if (rt.count > 0) {
-    pageCount = (rt.count + HELP_LINES_PER_PAGE - 1) / HELP_LINES_PER_PAGE;
-    if (pageCount < 1) pageCount = 1;
-  }
+  uint8_t pageCount = rt.count ? (uint8_t)((rt.count + HELP_LINES_PER_PAGE - 1) / HELP_LINES_PER_PAGE) : 1;
   if (helpPage >= pageCount) helpPage = pageCount - 1;
 
   if (btnP1.repeat(in.p1.pressed) && pageCount > 1) {
@@ -390,14 +484,116 @@ static void updateHelp(const Inputs& in, Ctx& c) {
   uint8_t linesOnPage = 0;
   if (rt.count > 0) {
     uint8_t start = helpPage * HELP_LINES_PER_PAGE;
-    linesOnPage = (uint8_t)((rt.count - start < HELP_LINES_PER_PAGE)
-                             ? (rt.count - start) : HELP_LINES_PER_PAGE);
+    linesOnPage = (uint8_t)((rt.count - start < HELP_LINES_PER_PAGE) ? (rt.count - start) : HELP_LINES_PER_PAGE);
     pageLines = rt.lines + start;
   }
-
   char right[8];
   snprintf(right, sizeof right, "%d/%d", helpPage + 1, pageCount);
-  Ui::rulesFrame(c.dpy, g->name(), right, pageLines, linesOnPage, "МЕНЮ=ИГРАТЬ  ЛИСТАЙ");
+  Ui::rulesFrame(c.dpy, g->name(), right, pageLines, linesOnPage,
+                 pageCount > 1 ? "МЕНЮ=ИГРАТЬ  ЛИСТАЙ" : "МЕНЮ = ИГРАТЬ");
+}
+
+// ============================================================
+//  Витрина, гашение, сон
+// ============================================================
+static void goToSleep() {
+  LOG_I("APP", "sleep");
+  leds.setFullCanvas(true);
+  leds.clear();
+  leds.show();
+  out.silence();
+  out.musicStop();
+  dpy.setPower(false);
+  delay(20);
+  // GPIO0..5 у ESP32-C3 умеют будить из глубокого сна; кнопки замыкают на GND
+  esp_deep_sleep_enable_gpio_wakeup((1ULL << PIN_BTN_P1) | (1ULL << PIN_BTN_P2) | (1ULL << PIN_BTN_MENU),
+                                    ESP_GPIO_WAKEUP_GPIO_LOW);
+  esp_deep_sleep_start();
+}
+
+static void updateAttract(Ctx& c) {
+  uint32_t idle = millis() - lastInput;
+  LedStrip& L = c.leds;
+  if (IDLE_SLEEP_MS && idle > IDLE_SLEEP_MS) { goToSleep(); return; }
+
+  if (idle > IDLE_DIM_MS) {
+    // экран погас, по кольцу раз в пару секунд проходит искра
+    c.dpy.setPower(false);
+    L.fade(200);
+    L.addAA(RING, (float)((c.now / 160) % 24), rgb(28, 10, 0));
+    return;
+  }
+
+  // ---- лента: четыре "обоев" по 8 секунд ----
+  uint32_t scene = (c.now / 8000) % 4;
+  switch (scene) {
+    case 0:                                              // радуга по всему полотну
+      for (int i = 0; i < 8; i++) {
+        L.set(ARM_P2, i, colHsv((uint8_t)(c.now / 18 - i * 8), 255, 150));
+        L.set(ARM_P1, i, colHsv((uint8_t)(c.now / 18 - 130 + i * 8), 255, 150));
+      }
+      for (int y = 0; y < 4; y++)
+        for (int x = 0; x < 4; x++) L.setXY(MATRIX_COL0 + x, y, colHsv((uint8_t)(c.now / 18 - 66 - x * 8 - y * 5), 255, 150));
+      break;
+    case 1: {                                            // сердцебиение
+      uint32_t t = c.now % 1100;
+      uint8_t b = t < 120 ? (uint8_t)(t * 2) : (t < 260 ? (uint8_t)(240 - (t - 120)) : (t < 380 ? (uint8_t)(100 + (t - 260)) : (uint8_t)(t < 1000 ? 220 - (t - 380) * 220 / 620 : 0)));
+      L.clear();
+      L.fill(CORE, colScale(rgb(255, 0, 40), b));
+      L.fill(RING, colScale(rgb(255, 0, 40), b / 4));
+      break;
+    }
+    case 2:                                              // костёр
+      for (int p = 0; p < LED_PHYSICAL_COUNT; p++)
+        if (random(100) < 35) L.setP(p, colLerp(L.getP(p), colHsv((uint8_t)random(4, 26), 255, (uint8_t)random(20, 190)), 120));
+      break;
+    default: {                                           // две кометы гоняются по кольцу
+      L.fade(222);
+      L.addAA(RING, (float)(c.now % 1200) / 100.0f, COL_P1);
+      L.addAA(RING, (float)(c.now % 1200) / 100.0f + 6.0f, COL_P2);
+      int i = (int)((c.now / 90) % 16);
+      L.add(ARM_P1, i, colScale(COL_P1, 90));
+      L.add(ARM_P2, i, colScale(COL_P2, 90));
+      break;
+    }
+  }
+
+  // ---- экран: логотип, вечный счёт, рекорды игр по очереди ----
+  if (!c.dpy.ready()) return;
+  Adafruit_SSD1306& g = c.dpy.gfx();
+  c.dpy.clear();
+  uint32_t page = (c.now / 4000) % 4;
+  if (page == 0) {
+    c.dpy.textCentered(26, "АРКАДА", 3);
+    c.dpy.textCentered(54, "НАЖМИ КНОПКУ", 1);
+  } else if (page == 2) {
+    char s[48];
+    c.dpy.textCentered(3, "ВЕЧНЫЙ СЧЕТ", 1);
+    snprintf(s, sizeof s, "%d:%d", store.wins(2), store.wins(1));
+    c.dpy.textCentered(22, s, 3);
+    c.dpy.textCentered(54, "СИНИЙ : ЗЕЛЕНЫЙ", 1);
+  } else {
+    // игра с рекордом, каждый раз другая
+    int n = manager.count(), idx = (int)((c.now / 8000 * 7 + page) % n);
+    for (int k = 0; k < n; k++, idx = (idx + 1) % n)
+      if (store.best(manager.at(idx)->id()) > 0) break;
+    Game* gm = manager.at(idx);
+    int b = store.best(gm->id());
+    c.dpy.text(0, 1, gm->name(), 2);
+    if (gm->icon()) Gfx::sprite16(g, gm->icon(), 4, 22, 2);
+    char s[48];
+    if (b > 0) {
+      snprintf(s, sizeof s, "%d", b);
+      c.dpy.text(48, 24, "РЕКОРД", 1);
+      c.dpy.text(48, 36, s, 2);
+    } else {
+      Cat k = gm->category();
+      c.dpy.text(48, 26, k == Cat::Versus ? "ИГРА ДЛЯ" : k == Cat::Coop ? "ВМЕСТЕ" : "РЕКОРДА", 1);
+      c.dpy.text(48, 36, k == Cat::Versus ? "ДВОИХ" : k == Cat::Coop ? "ВЕСЕЛЕЕ" : "ЕЩЕ НЕТ", 1);
+    }
+    c.dpy.textCentered(56, "НАЖМИ КНОПКУ", 1);
+  }
+  c.dpy.flush();
 }
 
 // ============================================================
@@ -415,21 +611,23 @@ void loop() {
   out.update();
   dpy.pump();          // кадр OLED уходит по I2C кусками, между опросами кнопок
 
-  uint32_t now = millis();
-  if (now - lastFrame < FRAME_MS) return;
+  uint32_t real = millis();
+  if (real - lastFrame < FRAME_MS) return;
 
-  uint32_t dtMs = now - lastFrame;
-  if (dtMs > 100) dtMs = 100;          // после блокирующих пауз не «телепортируемся»
-  lastFrame = now;
+  uint32_t dtMs = real - lastFrame;
+  if (dtMs > 60) dtMs = 60;            // после блокирующих пауз не «телепортируемся»
+  lastFrame = real;
 
   Inputs in;
   fillBtn(in.p1, btnP1, latchP1);
   fillBtn(in.p2, btnP2, latchP2);
   fillBtn(in.menu, btnMenu, latchMenu);
 
-  if (in.p1.pressed || in.p2.pressed || in.menu.pressed) lastInput = now;
+  bool touched = in.p1.pressed || in.p2.pressed || in.menu.pressed;
+  if (touched) lastInput = real;
 
-  Ctx c{ now, dtMs, dtMs / 1000.0f, leds, dpy, out, fx };
+  Ctx c{ gameMillis(), dtMs, dtMs / 1000.0f, leds, dpy, out, fx };
+  uint32_t workFrom = micros();
 
   // ---- маленькая кнопка: короткое нажатие по отпусканию,
   //      длинное — сразу по достижении порога ----
@@ -439,46 +637,75 @@ void loop() {
 
   switch (state) {
     case AppState::Menu:
-      // Зелёная (физически справа) — листает ВНИЗ, синяя (слева) — ВВЕРХ.
-      if (btnP1.repeat(in.p1.pressed)) { manager.next(); out.sfx(Sfx::Click); }
-      if (btnP2.repeat(in.p2.pressed)) { manager.prev(); out.sfx(Sfx::Click); }
-      if (menuShort) { out.sfx(Sfx::Select); enterHelp(); break; }
-      if (menuLong)  { runDiagnostics(); lastFrame = millis(); out.music(&MUSIC_MENU); }
+      if (menuShort) {
+        out.sfx(Sfx::Select);
+        if (store.seen(manager.now()->id()) || manager.now()->rules().count == 0) enterPlay();
+        else enterHelp();
+        break;
+      }
+      if (menuLong) { out.sfx(Sfx::Select); enterHelp(); break; }
+      if (real - lastInput > IDLE_ATTRACT_MS) { state = AppState::Attract; out.musicStop(); break; }
       updateMenu(in, c);
       break;
 
     case AppState::Help:
-      // P1/P2 листают описание, MENU — старт игры, удержание — назад в меню.
       if (menuShort) { out.sfx(Sfx::Select); enterPlay(); break; }
       if (menuLong)  { out.sfx(Sfx::Back); enterMenu(); break; }
       updateHelp(in, c);
       break;
 
-    case AppState::Play:
-      if (menuShort) { out.sfx(Sfx::Back); enterMenu(); break; }
-      if (menuLong)  { out.sfx(Sfx::Select); manager.resetCurrent(); fx.reset();
-                       out.music(manager.now()->music()); }
-      manager.now()->update(in, c);
+    case AppState::Play: {
+      Game* g = manager.now();
+      if (menuShort || menuLong) {
+        if (g->pausable()) enterPause();
+        else { out.sfx(Sfx::Back); enterMenu(); }
+        break;
+      }
+      g->update(in, c);
+      if (g->wantsExit()) enterMenu();
+      break;
+    }
+
+    case AppState::Pause:
+      if (resumeAt) {                       // короткая пауза, чтобы вернуть пальцы на место
+        if (real >= resumeAt) { resumeAt = 0; swallowButtons(); gamePause(false); state = AppState::Play; }
+        break;
+      }
+      if (in.p1.pressed) { out.sfx(Sfx::Select); resumeAt = real + 450; break; }
+      if (in.p2.pressed) { out.sfx(Sfx::Select); enterPlay(); break; }
+      if (menuShort)     { out.sfx(Sfx::Back); enterMenu(); break; }
+      Ui::pause(dpy, manager.now()->name());
       break;
 
-    default:
-      enterMenu();
+    case AppState::Attract:
+      if (touched) { enterMenu(); swallowButtons(); menuLongUsed = btnMenu.held(); break; }
+      updateAttract(c);
       break;
   }
 
   // Эффекты рисуются поверх кадра игры — так искры и вспышки
   // не мешают игровой логике и работают одинаково во всех играх.
-  fx.update(c.dt);
-  fx.draw(leds);
-  leds.show();
+  if (state == AppState::Pause) {
+    leds.show();
+  } else {
+    fx.update(c.dt);
+    fx.draw(leds);
+    leds.show();
+  }
 
-  // Сердцебиение в лог: видно, что живы и где находимся.
-  static uint32_t lastBeat = 0;
-  if (now - lastBeat >= 10000) {
-    lastBeat = now;
-    LOG_I("HB", "up=%lus state=%s game=%s heap=%u",
-          (unsigned long)(now / 1000),
-          state == AppState::Menu ? "menu" : state == AppState::Help ? "help" : "play",
-          manager.now()->name(), ESP.getFreeHeap());
+  // Сердцебиение в лог: видно, что живы, где находимся, сколько ест лента и
+  // укладывается ли кадр в FRAME_MS (у C3 нет аппаратной плавающей точки).
+  static uint32_t lastBeat = 0, worstUs = 0, sumUs = 0, frames = 0;
+  uint32_t spent = micros() - workFrom;
+  worstUs = max(worstUs, spent);
+  sumUs += spent;
+  frames++;
+  if (real - lastBeat >= 10000) {
+    lastBeat = real;
+    LOG_I("HB", "up=%lus state=%d game=%s heap=%u led=%umA frame avg=%lu max=%lu us, %lu fps",
+          (unsigned long)(real / 1000), (int)state, manager.now()->id(),
+          (unsigned)ESP.getFreeHeap(), leds.lastMa(),
+          (unsigned long)(sumUs / frames), (unsigned long)worstUs, (unsigned long)(frames / 10));
+    worstUs = sumUs = frames = 0;
   }
 }

@@ -1,489 +1,647 @@
 #include "games.h"
-#include "sprites.h"
+#include "gfx.h"
+#include "monsters.h"
+#include "raycast.h"
 #include <math.h>
 
 // ============================================================
-//  DOOM — арена от первого лица (1 игрок)
+//  ДУМ — волны демонов от первого лица (1 игрок)
 // ============================================================
-//  Две кнопки на всё:
-//    ничего не нажато — идёшь вперёд сам (скользишь вдоль стен);
-//    держишь ЗЕЛЁНУЮ — стоишь и поворачиваешься вправо, СИНЮЮ — влево;
-//    зажал ОБЕ — стоишь и стреляешь очередями.
-//  Арена 16x16 с колоннами, демоны появляются волнами у краёв и идут
-//  к тебе; подошёл вплотную — кусает. Два попадания — демон лопается.
-//  Волна зачищена — следующая больше, и немного здоровья в награду.
-//  OLED: рейкастинг стен + спрайты демонов с масштабом по дальности и
-//  проверкой по z-буферу, дробовик снизу с отдачей и вспышкой.
-//  Матрица: радар 4x4 (клетка = 2x2 арены), ты в центре, демоны красным.
+//  Две кнопки: одна — поворот в свою сторону, обе — бежать вперёд.
+//  Ружьё стреляет само, как только враг в центре экрана: играть можно
+//  и нужно на поворотах, а не на долбёжке. Вплотную дробь бьёт вдвое.
+//
+//  Кольцо матрицы — радар: верх — то, что впереди, низ — за спиной.
+//  Рукава вспыхивают вместе с выстрелом. На жёлтой полосе экрана —
+//  лицо героя: смотрит туда, откуда его бьют, и мрачнеет от ран.
+//
+//  В прежней версии поворот шёл рывками по 45 градусов, все демоны были
+//  одинаковыми, а стрельба и ходьба требовали трёх разных жестов.
 
-static const char* KEY_BEST = "doom";
-static const int   N = MATRIX_SIZE;
-static const int   MW = DOOM_MAP;                // 16
-static const float FOV = 1.0472f;
-static const int   RAYS = 64;
-static const int   SCENE_Y0 = 18, SCENE_H = 46;
-static const int   MID = SCENE_Y0 + SCENE_H / 2;
+namespace {
 
-static inline int mcol(int x) { return MATRIX_COL0 + x; }
-
-// '#' — стена, '.' — пол. Старт в центре.
-static const char* ARENA[MW] = {
-  "################",
-  "#..............#",
-  "#..##......##..#",
-  "#..##......##..#",
-  "#......##......#",
-  "#......##......#",
-  "#..#........#..#",
-  "#..#........#..#",
-  "#..#........#..#",
-  "#..#........#..#",
-  "#......##......#",
-  "#......##......#",
-  "#..##......##..#",
-  "#..##......##..#",
-  "#..............#",
-  "################",
+const int MW = 16;
+const char* const MAPS[3][MW] = {
+  {
+    "################", "#..............#", "#..##......##..#", "#..##......##..#",
+    "#......##......#", "#......##......#", "#..#........#..#", "#..#........#..#",
+    "#..#........#..#", "#..#........#..#", "#......##......#", "#......##......#",
+    "#..##......##..#", "#..##......##..#", "#..............#", "################",
+  },
+  {
+    "################", "#......##......#", "#......##......#", "#..#........#..#",
+    "#..#........#..#", "#.....#..#.....#", "#....#....#....#", "###..........###",
+    "###..........###", "#....#....#....#", "#.....#..#.....#", "#..#........#..#",
+    "#..#........#..#", "#......##......#", "#......##......#", "################",
+  },
+  {
+    "################", "#..............#", "#.####....####.#", "#.#..........#.#",
+    "#.#..........#.#", "#.#..##..##..#.#", "#....#....#....#", "#..............#",
+    "#..............#", "#....#....#....#", "#.#..##..##..#.#", "#.#..........#.#",
+    "#.#..........#.#", "#.####....####.#", "#..............#", "################",
+  },
 };
-static inline bool isWall(int x, int y) {
-  if (x < 0 || y < 0 || x >= MW || y >= MW) return true;
-  return ARENA[y][x] == '#';
+int s_map = 0;
+
+uint8_t cellAt(int x, int y) {
+  if (x < 0 || y < 0 || x >= MW || y >= MW) return 1;
+  return MAPS[s_map][y][x] == '#' ? 1 : 0;
 }
 
-void DoomGame::reset() {
-  px = 8.0f; py = 8.0f; ang = -1.5708f;
-  angFrom = angTo = ang; turnStart = turnUntil = 0;
-  firedDuring[0] = firedDuring[1] = false;
-  hp = DOOM_HP;
-  wave = 0;
-  kills = 0;
-  alive = 0;
-  toSpawn = 0;
-  spawnIn = 0;
-  for (auto& e : foes) e.active = false;
-  fireCd = 0;
-  muzzleUntil = 0;
-  hurtUntil = 0;
-  best = store.best(KEY_BEST);
-  newRecord = false;
-  over = false;
-  overUntil = 0;
-  lastOled = 0;
-  // углы клеток кольца вокруг центра матрицы (столбец 9.5, ряд 1.5),
-  // ряд растёт вниз — как экранные координаты
-  for (int i = 0; i < RING.len; i++) {
-    int ph = RING.idx[i];
-    float cx = 0, cy = 0;
-    for (int r = 0; r < LED_GRID_ROWS; r++)
-      for (int cc = 0; cc < LED_GRID_COLS; cc++)
-        if (LED_GRID[r][cc] == ph) { cx = (float)cc; cy = (float)r; }
-    ringAng[i] = atan2f(cy - 1.5f, cx - (MATRIX_COL0 + 1.5f));
+enum Kind : uint8_t { IMP, PIG, EYE, BOSS };
+struct KindInfo {
+  const uint16_t* a;
+  const uint16_t* b;
+  float size, lift, speed;
+  int8_t hp;
+  uint8_t bite;
+  int points;
+};
+const KindInfo KINDS[] = {
+  { SPR_IMP_A,  SPR_IMP_B,  0.80f, 0.00f, 0.95f, 2,  8,  10 },
+  { SPR_PIG_A,  SPR_PIG_B,  0.84f, 0.00f, 1.55f, 3, 12,  20 },
+  { SPR_EYE_A,  SPR_EYE_B,  0.72f, 0.18f, 0.75f, 2, 10,  25 },
+  { SPR_BOSS_A, SPR_BOSS_B, 1.20f, 0.00f, 0.80f, 18, 22, 150 },
+};
+
+const uint32_t GUN[20] = {
+  0x003C00, 0x005A00, 0x005A00, 0x007E00, 0x00DB00, 0x009900, 0x009900, 0x009900, 0x019980, 0x011880,
+  0x011880, 0x03FFC0, 0x03FFC0, 0x020040, 0x03FFC0, 0x07FFE0, 0x06DB60, 0x05B6E0, 0x0EDB70, 0x0DB6F0,
+};
+
+const Note T_DOOM[] = {
+  {82, 120}, {82, 120}, {165, 120}, {82, 120}, {82, 120}, {147, 120}, {82, 120}, {82, 120},
+  {131, 120}, {82, 120}, {82, 120}, {117, 120}, {82, 120}, {82, 120}, {123, 120}, {131, 120},
+  {82, 120}, {82, 120}, {165, 120}, {82, 120}, {82, 120}, {147, 120}, {82, 120}, {82, 120},
+  {131, 120}, {82, 120}, {82, 120}, {117, 360},
+};
+const MusicTrack MUSIC = makeTrack(T_DOOM);
+
+const Note S_HURT[] = { {90, 60}, {70, 80} };
+const Note S_DIE[]  = { {320, 40}, {180, 60}, {90, 120} };
+const Note S_BITE[] = { {200, 50}, {0, 30}, {150, 120} };
+const Note S_WAVE[] = { {165, 120}, {196, 120}, {220, 200} };
+const SfxOverride BANK_ITEMS[] = {
+  SFX_SLIDE(Shoot, 700, 120, 110), SFX_MEL(Hit, S_HURT), SFX_MEL(Explode, S_DIE), SFX_MEL(Error, S_BITE), SFX_MEL(LevelUp, S_WAVE),
+};
+const SfxBank BANK = makeBank(BANK_ITEMS);
+
+const float WALK = 2.5f;             // клеток в секунду
+const uint32_t FIRE_MS = 360, RAGE_FIRE_MS = 150, RAGE_MS = 8000;
+
+class DoomGame : public Game {
+public:
+  const char* name() const override { return "ДУМ"; }
+  const char* id() const override { return "doom2"; }
+  const uint16_t* icon() const override { return ICON_DOOM; }
+  const char* hint() const override { return "ОДНА=ПОВОРОТ ОБЕ=ВПЕРЕД АВТООГОНЬ"; }
+  uint8_t players() const override { return 1; }
+  Color theme() const override { return rgb(230, 20, 0); }
+  bool  fullCanvas() const override { return true; }
+  const MusicTrack* music() const override { return &MUSIC; }
+  const SfxBank* sounds() const override { return &BANK; }
+  RuleText rules() const override {
+    static const char* L[] = {
+      "СИНЯЯ = НАЛЕВО",
+      "ЗЕЛЕНАЯ = НАПРАВО",
+      "ОБЕ = ВПЕРЕД",
+      "РУЖЬЕ СТРЕЛЯЕТ САМО",
+      "ДЕРЖИ ВРАГА В ЦЕНТРЕ",
+      "КОЛЬЦО = РАДАР",
+      "ВЕРХ КОЛЬЦА = ВПЕРЕДИ",
+      "ЧЕРЕП = ЯРОСТЬ",
+    };
+    return { L, (uint8_t)(sizeof(L) / sizeof(L[0])) };
   }
-  nextWave(millis());
-}
 
-void DoomGame::nextWave(uint32_t now) {
-  wave++;
-  toSpawn = 1 + wave;
-  spawnIn = 1.2f;
-  hp += DOOM_WAVE_HEAL;
-  if (hp > DOOM_HP) hp = DOOM_HP;
-  waveBannerUntil = now + 1500;
-}
+  void reset() override {
+    run.begin(id());
+    s_map = 0;
+    v.x = 8.0f;
+    v.y = 8.0f;
+    v.a = -1.5708f;
+    hp = 100;
+    wave = kills = combo = 0;
+    comboUntil = rageUntil = hurtUntil = muzzleUntil = fireCd = flowAt = 0;
+    soloMs = 0;
+    walk = dist = 0;
+    for (auto& f : foes) f.on = false;
+    for (auto& b : balls) b.on = false;
+    for (auto& i : items) i.on = false;
+    say = "";
+    sayUntil = 0;
+    Ray::flow(cellAt, MW, MW, 8, 8, path);
+    nextWave(gameMillis());
+  }
 
-void DoomGame::spawnFoe() {
-  // у краёв арены, не ближе 5 клеток к игроку
-  for (int tries = 0; tries < 30; tries++) {
-    int x = random(1, MW - 1), y = random(1, MW - 1);
-    if (x > 2 && x < MW - 3 && y > 2 && y < MW - 3) continue;
-    if (isWall(x, y)) continue;
-    float dx = x + 0.5f - px, dy = y + 0.5f - py;
-    if (dx * dx + dy * dy < 25.0f) continue;
-    for (auto& e : foes) {
-      if (e.active) continue;
-      e.active = true; e.dying = false;
-      e.x = x + 0.5f; e.y = y + 0.5f;
-      e.hp = DOOM_FOE_HP;
-      e.biteAt = 0;
-      e.hitUntil = 0;
-      e.speed = DOOM_FOE_SPEED + wave * 0.06f;
-      e.growled = false;
-      alive++;
+  void update(const Inputs& in, Ctx& c) override {
+    if (run.over) {
+      char line[48];
+      snprintf(line, sizeof line, "ВОЛНА %d  УБИТО %d", wave, kills);
+      if (run.result(in, c, "ДУМ", line, theme())) { reset(); playMusic(c); }
       return;
     }
-    return;
+    steer(in, c);
+    if (c.now >= flowAt) {
+      flowAt = c.now + 220;
+      Ray::flow(cellAt, MW, MW, (int)v.x, (int)v.y, path);
+    }
+    shootIfAimed(c);
+    updateWave(c);
+    for (auto& f : foes) if (f.on) think(f, c);
+    updateBalls(c);
+    updateItems(c);
+    if (hp <= 0) {
+      hp = 0;
+      c.out.buzz(300);
+      run.finish(c);
+      return;
+    }
+    render(c);
+    oled(c);
   }
-}
 
-// Шаг с проверкой столкновений по осям — скользим вдоль стен.
-void DoomGame::tryMove(float dx, float dy) {
-  const float R = 0.25f;
-  float nx = px + dx;
-  if (!isWall((int)(nx + (dx > 0 ? R : -R)), (int)(py - R)) &&
-      !isWall((int)(nx + (dx > 0 ? R : -R)), (int)(py + R))) px = nx;
-  float ny = py + dy;
-  if (!isWall((int)(px - R), (int)(ny + (dy > 0 ? R : -R))) &&
-      !isWall((int)(px + R), (int)(ny + (dy > 0 ? R : -R)))) py = ny;
-}
+private:
+  struct Foe {
+    float x, y;
+    Kind kind;
+    int8_t hp;
+    bool on, dying, awake;
+    uint32_t hitUntil, biteAt, shotAt, dieUntil;
+  };
+  struct Ball { float x, y, vx, vy; bool on; };
+  struct Item { float x, y; uint8_t kind; bool on; uint32_t until; };     // 0 аптечка, 1 ярость
 
-// Дистанция до стены вдоль луча (для проверки, что демон не за стеной).
-float DoomGame::wallDist(float a) const {
-  float rdx = cosf(a), rdy = sinf(a);
-  int mx = (int)px, my = (int)py;
-  float ddx = (rdx == 0) ? 1e9f : fabsf(1.0f / rdx);
-  float ddy = (rdy == 0) ? 1e9f : fabsf(1.0f / rdy);
-  int sx, sy; float sdx, sdy;
-  if (rdx < 0) { sx = -1; sdx = (px - mx) * ddx; } else { sx = 1; sdx = (mx + 1.0f - px) * ddx; }
-  if (rdy < 0) { sy = -1; sdy = (py - my) * ddy; } else { sy = 1; sdy = (my + 1.0f - py) * ddy; }
-  int side = 0;
-  for (int it = 0; it < 40; it++) {
-    if (sdx < sdy) { sdx += ddx; mx += sx; side = 0; } else { sdy += ddy; my += sy; side = 1; }
-    if (isWall(mx, my)) break;
+  SoloRun  run;
+  Ray::View v;
+  Foe      foes[9];
+  Ball     balls[6];
+  Item     items[5];
+  uint8_t  path[MW * MW];
+  float    z[OLED_WIDTH];
+  int      hp = 100, wave = 0, kills = 0, toSpawn = 0, combo = 0, lookSide = 0;
+  bool     bossDue = false;
+  float    walk = 0, dist = 0, soloMs = 0;
+  uint32_t spawnAt = 0, flowAt = 0, fireCd = 0, muzzleUntil = 0, hurtUntil = 0;
+  uint32_t rageUntil = 0, comboUntil = 0, sayUntil = 0;
+  const char* say = "";
+  char     waveText[20];
+
+  bool rage(uint32_t now) const { return now < rageUntil; }
+
+  // ---------------- движение ----------------
+  void steer(const Inputs& in, Ctx& c) {
+    bool r = in.p1.held, l = in.p2.held;
+    if (r != l) {
+      // разгон поворота: касание — точная подводка, удержание — разворот
+      soloMs += c.dt * 1000.0f;
+      float rate = 1.0f + (soloMs < 380 ? soloMs : 380.0f) * 0.0068f;
+      if (rate > 3.6f) rate = 3.6f;
+      v.a = Ray::wrap(v.a + (r ? rate : -rate) * c.dt);
+    } else {
+      soloMs = 0;
+    }
+    float target = (r && l) ? WALK * (rage(c.now) ? 1.3f : 1.0f) : 0.0f;
+    walk += (target - walk) * (c.dt * 9.0f > 1.0f ? 1.0f : c.dt * 9.0f);
+    if (walk > 0.05f) {
+      float ox = v.x, oy = v.y;
+      Ray::slide(v.x, v.y, cosf(v.a) * walk * c.dt, sinf(v.a) * walk * c.dt, 0.24f, cellAt);
+      dist += fabsf(v.x - ox) + fabsf(v.y - oy);
+    }
   }
-  return (side == 0) ? (sdx - ddx) : (sdy - ddy);
-}
 
-void DoomGame::fire(Ctx& c) {
-  fireCd = c.now + DOOM_FIRE_MS;
-  muzzleUntil = c.now + 90;
-  c.out.sfx(Sfx::Shoot);
-  c.out.buzz(25);
-
-  // ближайший демон в створе прицела и не за стеной
-  Foe* target = nullptr;
-  float bestD = 99.0f;
-  for (auto& e : foes) {
-    if (!e.active || e.dying) continue;
-    float dx = e.x - px, dy = e.y - py;
-    float dist = sqrtf(dx * dx + dy * dy);
-    float rel = atan2f(dy, dx) - ang;
-    while (rel > 3.14159f) rel -= 6.28318f;
-    while (rel < -3.14159f) rel += 6.28318f;
-    float tol = atan2f(0.45f, dist);              // половина ширины демона
-    if (tol < DOOM_AIM_HALF) tol = DOOM_AIM_HALF; // при шаге поворота 45° створ щедрый
-    if (fabsf(rel) > tol) continue;
-    if (dist > wallDist(ang)) continue;
-    if (dist < bestD) { bestD = dist; target = &e; }
+  // ---------------- стрельба ----------------
+  Foe* aimed(float& bestDepth) {
+    Foe* best = nullptr;
+    bestDepth = 99;
+    for (auto& f : foes) {
+      if (!f.on || f.dying) continue;
+      int sx;
+      float depth;
+      if (!Ray::project(v, f.x, f.y, sx, depth) || depth > bestDepth) continue;
+      float half = Ray::WALL_H * KINDS[f.kind].size / depth * 0.42f + 3.0f;
+      if (fabsf((float)(sx - OLED_WIDTH / 2)) > half) continue;
+      if (!Ray::sees(v, f.x, f.y, cellAt)) continue;
+      best = &f;
+      bestDepth = depth;
+    }
+    return best;
   }
-  if (!target) return;
-  target->hp--;
-  target->hitUntil = c.now + 120;
-  if (target->hp <= 0) {
-    target->dying = true;
-    target->dieUntil = c.now + 300;
-    alive--;
+
+  void shootIfAimed(Ctx& c) {
+    if (c.now < fireCd) return;
+    float depth;
+    Foe* f = aimed(depth);
+    if (!f) return;
+    fireCd = c.now + (rage(c.now) ? RAGE_FIRE_MS : FIRE_MS);
+    muzzleUntil = c.now + 70;
+    c.out.sfx(Sfx::Shoot);
+    c.out.buzz(22);
+    f->hp -= depth < 1.8f ? 2 : 1;
+    f->hitUntil = c.now + 110;
+    f->awake = true;
+    // отдача отбрасывает мелочь
+    if (f->kind != BOSS) Ray::slide(f->x, f->y, cosf(v.a) * 0.18f, sinf(v.a) * 0.18f, 0.2f, cellAt);
+    if (f->hp > 0) return;
+    f->dying = true;
+    f->dieUntil = c.now + 320;
     kills++;
+    combo = c.now < comboUntil ? combo + 1 : 1;
+    comboUntil = c.now + 1800;
+    run.score += KINDS[f->kind].points + (combo - 1) * 5;
     c.out.sfx(Sfx::Explode);
-    c.out.buzzPattern(2, 50, 40);
-  } else {
-    c.out.sfx(Sfx::Hit);
-  }
-}
-
-void DoomGame::update(const Inputs& in, Ctx& c) {
-  if (over) {
-    if (c.now >= overUntil && (in.p1.pressed || in.p2.pressed)) { reset(); return; }
-    if (c.now >= overUntil + 8000) { reset(); return; }
-    Bg::confetti(c.leds, c.now, rgb(140, 0, 0), rgb(30, 0, 0));
-    char sub[22];
-    snprintf(sub, sizeof sub, "ВОЛНА %d  УБИТО %d", wave, kills);
-    Ui::banner(c.dpy, "ТЫ ПОГИБ", sub, newRecord ? "НОВЫЙ РЕКОРД!" : "ЖМИ ДЛЯ ПОВТОРА");
-    return;
+    if (combo == 2) announce("ДУБЛЬ!", c.now, 900);
+    if (combo == 3) announce("ТРОЙНОЕ!", c.now, 900);
+    if (combo >= 4) announce("УРАГАН!", c.now, 900);
+    if (f->kind == BOSS) { drop(f->x, f->y, 1, c.now); announce("БАРОН ПОВЕРЖЕН", c.now, 1600); }
+    else if (random(100) < (hp < 60 ? 24 : 10)) drop(f->x, f->y, 0, c.now);
+    else if (random(100) < 7) drop(f->x, f->y, 1, c.now);
   }
 
-  // ---- управление: тап = поворот на 45°, держишь одну = идёшь,
-  //      держишь обе = стоишь и стреляешь ----
-  if (in.p1.pressed) firedDuring[0] = false;
-  if (in.p2.pressed) firedDuring[1] = false;
-  bool g = in.p1.held, b = in.p2.held;
+  void announce(const char* t, uint32_t now, uint32_t ms) { say = t; sayUntil = now + ms; }
 
-  if (turnUntil) {                                   // анимация поворота
-    if (c.now >= turnUntil) { ang = angTo; turnUntil = 0; }
-    else {
-      float k = (float)(c.now - turnStart) / (float)(turnUntil - turnStart);
-      ang = angFrom + (angTo - angFrom) * k;
+  // ---------------- волны ----------------
+  void nextWave(uint32_t now) {
+    wave++;
+    toSpawn = 2 + wave * 2;
+    if (toSpawn > 20) toSpawn = 20;
+    bossDue = wave % 5 == 0;
+    spawnAt = now + 1300;
+    if (wave > 1) hp = min(100, hp + 12);
+    snprintf(waveText, sizeof waveText, "ВОЛНА %d", wave);
+    announce(waveText, now, 1500);
+  }
+
+  int alive() const {
+    int n = 0;
+    for (auto& f : foes) if (f.on && !f.dying) n++;
+    return n;
+  }
+
+  void updateWave(Ctx& c) {
+    if (toSpawn == 0) {
+      if (alive() > 0) return;
+      // новая арена каждые три волны: переставляем игрока в центр
+      if (wave % 3 == 0) {
+        s_map = (s_map + 1) % 3;
+        v.x = v.y = 8.0f;
+        for (auto& b : balls) b.on = false;
+        for (auto& i : items) i.on = false;
+        flowAt = 0;
+      }
+      run.score += wave * 10;
+      c.out.sfx(Sfx::LevelUp);
+      c.fx.flash(rgb(0, 140, 60), 250);
+      nextWave(c.now);
+      return;
     }
-  }
-
-  if (g && b) {
-    if (c.now >= fireCd) { fire(c); firedDuring[0] = firedDuring[1] = true; }
-  } else {
-    // тап — поворот (если за это нажатие не стреляли и вторая не зажата)
-    int turn = 0;
-    if (in.p1.released && in.p1.lastHeldMs < DOOM_TAP_MS && !firedDuring[0] && !b) turn = +1;
-    if (in.p2.released && in.p2.lastHeldMs < DOOM_TAP_MS && !firedDuring[1] && !g) turn = -1;
-    if (turn && !turnUntil) {
-      angFrom = ang;
-      angTo = ang + turn * DOOM_TURN_STEP;
-      turnStart = c.now; turnUntil = c.now + DOOM_TURN_MS;
-      c.out.tone(500, 10);
-    }
-    // удержание одной — ход вперёд
-    bool walk = (g && in.p1.heldMs >= DOOM_TAP_MS) || (b && in.p2.heldMs >= DOOM_TAP_MS);
-    if (walk && !turnUntil && c.now >= waveBannerUntil)
-      tryMove(cosf(ang) * DOOM_WALK_SPEED * c.dt, sinf(ang) * DOOM_WALK_SPEED * c.dt);
-  }
-  while (ang > 3.14159f) { ang -= 6.28318f; angFrom -= 6.28318f; angTo -= 6.28318f; }
-  while (ang < -3.14159f) { ang += 6.28318f; angFrom += 6.28318f; angTo += 6.28318f; }
-
-  // ---- спавн волны ----
-  if (toSpawn > 0) {
-    spawnIn -= c.dt;
-    if (spawnIn <= 0) { spawnFoe(); toSpawn--; spawnIn = 1.6f - wave * 0.1f; if (spawnIn < 0.5f) spawnIn = 0.5f; }
-  } else if (alive <= 0) {
-    nextWave(c.now);
-    c.out.sfx(Sfx::LevelUp);
-    c.fx.flash(rgb(0, 120, 60), 250);
-  }
-
-  // ---- демоны ----
-  for (auto& e : foes) {
-    if (!e.active) continue;
-    if (e.dying) { if (c.now >= e.dieUntil) e.active = false; continue; }
-    float dx = px - e.x, dy = py - e.y;
-    float dist = sqrtf(dx * dx + dy * dy);
-    if (!e.growled && dist < 2.5f) { e.growled = true; c.out.tone(110, 90); c.out.buzz(15); }
-    if (dist > 0.9f) {
-      float step = e.speed * c.dt;
-      float nx = e.x + dx / dist * step, ny = e.y + dy / dist * step;
-      if (!isWall((int)nx, (int)e.y)) e.x = nx;
-      if (!isWall((int)e.x, (int)ny)) e.y = ny;
-    } else if (c.now >= e.biteAt) {
-      e.biteAt = c.now + DOOM_BITE_MS;
-      hp -= DOOM_BITE_DMG;
-      hurtUntil = c.now + 250;
-      c.out.sfx(Sfx::Error);
-      c.out.buzzPattern(2, 80, 60);
-      c.fx.flash(rgb(180, 0, 0), 200);
-      if (hp <= 0) {
-        hp = 0;
-        over = true; overUntil = c.now + 1200;
-        newRecord = store.submit(KEY_BEST, kills);
-        best = store.best(KEY_BEST);
-        c.out.sfx(Sfx::GameOver);
+    int limit = 3 + wave / 2;
+    if (limit > 8) limit = 8;
+    if (c.now < spawnAt || alive() >= limit) return;
+    spawnAt = c.now + (uint32_t)max(350, 1500 - wave * 90);
+    for (int t = 0; t < 60; t++) {
+      int x = (int)random(1, MW - 1), y = (int)random(1, MW - 1);
+      uint8_t d = path[y * MW + x];
+      if (d == Ray::FAR || d < 6) continue;
+      if (t < 40 && Ray::sees(v, x + 0.5f, y + 0.5f, cellAt)) continue;
+      for (auto& f : foes) {
+        if (f.on) continue;
+        int r = (int)random(100);
+        f = Foe();
+        f.on = true;
+        f.x = x + 0.5f;
+        f.y = y + 0.5f;
+        f.kind = bossDue ? BOSS : (wave >= 3 && r < 24) ? EYE : (wave >= 2 && r < 52) ? PIG : IMP;
+        f.hp = KINDS[f.kind].hp;
+        if (f.kind == BOSS) { f.hp = (int8_t)(f.hp + wave); announce("БАРОН!", c.now, 1400); c.out.slide(60, 160, 600); c.out.buzz(400); }
+        f.shotAt = c.now + (uint32_t)random(1200, 2400);
+        bossDue = false;
+        toSpawn--;
         return;
       }
+      return;
     }
   }
 
-  render(c);
-  if (c.now - lastOled >= 50) { lastOled = c.now; oled(c); }
-}
+  // ---------------- демоны ----------------
+  void hurt(int dmg, float fx, float fy, Ctx& c) {
+    hp -= dmg;
+    hurtUntil = c.now + 260;
+    float rel = Ray::wrap(atan2f(fy - v.y, fx - v.x) - v.a);
+    lookSide = rel > 0.4f ? 1 : rel < -0.4f ? -1 : 0;
+    c.out.sfx(Sfx::Error);
+    c.out.buzzPattern(2, 80, 50);
+    c.fx.flash(rgb(170, 0, 0), 180);
+  }
 
-// ------------------------------------------------------------
-//  Лента: радар
-// ------------------------------------------------------------
-void DoomGame::render(Ctx& c) {
-  LedStrip& L = c.leds;
-  L.clear();
-
-  // ---- кольцо — радар относительно взгляда: верх матрицы = прямо
-  //      перед тобой, яркость = близость, мигание = кусает ----
-  for (int i = 0; i < RING.len; i++) L.set(RING, i, rgb(4, 4, 6));
-  for (auto& e : foes) {
-    if (!e.active || e.dying) continue;
-    float dx = e.x - px, dy = e.y - py;
-    float dist = sqrtf(dx * dx + dy * dy);
-    float rel = atan2f(dy, dx) - ang;                 // 0 = прямо, >0 = справа
-    float scr = -1.5708f + rel;                       // экранный угол: вверх = прямо
-    int bestI = 0; float bestD = 99;
-    for (int i = 0; i < RING.len; i++) {
-      float d = scr - ringAng[i];
-      while (d > 3.14159f) d -= 6.28318f;
-      while (d < -3.14159f) d += 6.28318f;
-      if (fabsf(d) < bestD) { bestD = fabsf(d); bestI = i; }
+  void think(Foe& f, Ctx& c) {
+    if (f.dying) { if (c.now >= f.dieUntil) f.on = false; return; }
+    const KindInfo& k = KINDS[f.kind];
+    float dx = v.x - f.x, dy = v.y - f.y;
+    float d = sqrtf(dx * dx + dy * dy);
+    Ray::View eye;
+    eye.x = f.x;
+    eye.y = f.y;
+    bool sees = Ray::sees(eye, v.x, v.y, cellAt);
+    if (sees && !f.awake) {
+      f.awake = true;
+      c.out.slide(f.kind == PIG ? 180 : 110, f.kind == EYE ? 260 : 70, 140);
     }
-    float k = 1.0f - (dist - 1.0f) / 9.0f;
-    if (k < 0.15f) k = 0.15f;
-    if (k > 1.0f) k = 1.0f;
-    uint8_t bright = (uint8_t)(40 + 215 * k);
-    if (dist < 1.3f && ((c.now / 90) & 1)) bright = 20;
-    L.add(RING, bestI, colScale(rgb(255, 0, 0), bright));
-  }
 
-  // ---- сердцевина — здоровье ----
-  float k = (float)hp / (float)DOOM_HP;
-  Color hc = colLerp(rgb(255, 20, 0), rgb(0, 220, 60), (uint8_t)(k * 255));
-  uint8_t hb = (c.now < hurtUntil) ? (((c.now / 60) & 1) ? 255 : 60) : (uint8_t)(60 + 120 * k);
-  L.fill(CORE, colScale(hc, hb));
-
-  // ---- рукав зелёного — здоровье шкалой, синего — демоны волны ----
-  float lit = k * ARM_P1.len;
-  for (int i = 0; i < ARM_P1.len; i++) {
-    float f = lit - i;
-    uint8_t bb = f >= 1.0f ? 150 : (f > 0 ? (uint8_t)(f * 150) : 0);
-    L.set(ARM_P1, i, colScale(hc, (uint8_t)(6 + bb)));
-  }
-  int total = 1 + wave, left = toSpawn + alive;
-  for (int i = 0; i < ARM_P2.len; i++) {
-    bool on = i < total && i < ARM_P2.len;
-    bool dead = on && i >= left;
-    L.set(ARM_P2, i, !on ? 0 : (dead ? rgb(10, 4, 4) : rgb(160, 0, 0)));
-  }
-}
-
-// ------------------------------------------------------------
-//  OLED: рейкастинг + спрайты
-// ------------------------------------------------------------
-static void drawScaled(Adafruit_SSD1306& g, const uint8_t* bmp, int bw, int bh,
-                       int cx, int bottom, int size, const float* zbuf, float dist) {
-  if (size < 2) { g.drawPixel(cx, bottom - 1, SSD1306_WHITE); return; }
-  int x0 = cx - size / 2, y0 = bottom - size;
-  int bytesPerRow = (bw + 7) / 8;
-  // чёрная подложка: вырез в стене, иначе белый демон на белой стене невидим
-  for (int sy = -1; sy <= size; sy++) {
-    int yy = y0 + sy;
-    if (yy < SCENE_Y0 || yy > SCENE_Y0 + SCENE_H - 1) continue;
-    for (int sx = -1; sx <= size; sx++) {
-      int xx = x0 + sx;
-      if (xx < 0 || xx >= OLED_WIDTH) continue;
-      if (zbuf[xx / 2] < dist) continue;
-      g.drawPixel(xx, yy, SSD1306_BLACK);
+    // ---- кусаются вплотную ----
+    float reach = f.kind == BOSS ? 1.15f : 0.85f;
+    if (d < reach) {
+      if (c.now >= f.biteAt) { f.biteAt = c.now + 900; hurt(k.bite, f.x, f.y, c); }
+      return;
     }
-  }
-  for (int sy = 0; sy < size; sy++) {
-    int yy = y0 + sy;
-    if (yy < SCENE_Y0 || yy > SCENE_Y0 + SCENE_H - 1) continue;
-    int srcY = sy * bh / size;
-    for (int sx = 0; sx < size; sx++) {
-      int xx = x0 + sx;
-      if (xx < 0 || xx >= OLED_WIDTH) continue;
-      if (zbuf[xx / 2] < dist) continue;
-      int srcX = sx * bw / size;
-      uint8_t byte = pgm_read_byte(bmp + srcY * bytesPerRow + srcX / 8);
-      if (byte & (0x80 >> (srcX & 7))) g.drawPixel(xx, yy, SSD1306_WHITE);
+    // ---- глаз и барон стреляют ----
+    if ((f.kind == EYE || f.kind == BOSS) && sees && c.now >= f.shotAt && d < 9) {
+      f.shotAt = c.now + (uint32_t)random(1500, 2600);
+      int n = f.kind == BOSS ? 1 : 0;
+      for (int s = -n; s <= n; s++) fireball(f.x, f.y, atan2f(dy, dx) + s * 0.30f);
+      c.out.slide(700, 200, 160);
     }
-  }
-}
+    if (f.kind == EYE && sees && d < 3.2f) return;           // держит дистанцию
 
-void DoomGame::oled(Ctx& c) {
-  Display& d = c.dpy;
-  Adafruit_SSD1306& g = d.gfx();
-  d.clear();
-
-  char top[26];
-  snprintf(top, sizeof top, "ЗД %d  ВОЛНА %d", hp, wave);
-  d.text(0, 1, top, 1);
-  char r[12];
-  snprintf(r, sizeof r, "УБИТО %d", kills);
-  d.text(OLED_WIDTH - Display::textWidth(r, 1), 1, r, 1);
-  g.drawFastHLine(0, 15, OLED_WIDTH, SSD1306_WHITE);
-
-  // ---- стены ----
-  float zbuf[RAYS];
-  for (int i = 0; i < RAYS; i++) {
-    float ra = ang - FOV / 2 + FOV * ((float)i + 0.5f) / RAYS;
-    float rdx = cosf(ra), rdy = sinf(ra);
-    int mx = (int)px, my = (int)py;
-    float ddx = (rdx == 0) ? 1e9f : fabsf(1.0f / rdx);
-    float ddy = (rdy == 0) ? 1e9f : fabsf(1.0f / rdy);
-    int sx, sy; float sdx, sdy;
-    if (rdx < 0) { sx = -1; sdx = (px - mx) * ddx; } else { sx = 1; sdx = (mx + 1.0f - px) * ddx; }
-    if (rdy < 0) { sy = -1; sdy = (py - my) * ddy; } else { sy = 1; sdy = (my + 1.0f - py) * ddy; }
-    int side = 0;
-    for (int it = 0; it < 40; it++) {
-      if (sdx < sdy) { sdx += ddx; mx += sx; side = 0; } else { sdy += ddy; my += sy; side = 1; }
-      if (isWall(mx, my)) break;
-    }
-    float dist = (side == 0) ? (sdx - ddx) : (sdy - ddy);
-    if (dist < 0.05f) dist = 0.05f;
-    zbuf[i] = dist;
-    int h = (int)(SCENE_H / dist);
-    if (h > SCENE_H) h = SCENE_H;
-    int y0 = MID - h / 2, y1 = MID + h / 2;
-    if (y0 < SCENE_Y0) y0 = SCENE_Y0;
-    if (y1 > SCENE_Y0 + SCENE_H - 1) y1 = SCENE_Y0 + SCENE_H - 1;
-    int x = i * 2;
-    if (side == 0) {
-      g.drawFastVLine(x, y0, y1 - y0 + 1, SSD1306_WHITE);
-      g.drawFastVLine(x + 1, y0, y1 - y0 + 1, SSD1306_WHITE);
-    } else {
-      for (int y = y0; y <= y1; y++) g.drawPixel(x + (y & 1), y, SSD1306_WHITE);
-    }
-  }
-
-  // ---- демоны, дальние первыми ----
-  for (int pass = 0; pass < 2; pass++) {
-    for (auto& e : foes) {
-      if (!e.active) continue;
-      float dx = e.x - px, dy = e.y - py;
-      float dist = sqrtf(dx * dx + dy * dy);
-      bool far = dist > 3.0f;
-      if ((pass == 0) != far) continue;
-      if (dist < 0.3f) continue;
-      float rel = atan2f(dy, dx) - ang;
-      while (rel > 3.14159f) rel -= 6.28318f;
-      while (rel < -3.14159f) rel += 6.28318f;
-      if (fabsf(rel) > FOV / 2 + 0.4f) continue;
-      float perp = dist * cosf(rel);
-      if (perp < 0.2f) perp = 0.2f;
-      int sx = (int)(64 + (rel / (FOV / 2)) * 64);
-      int h = (int)(SCENE_H / perp);
-      int size = (int)(h * 0.85f);
-      if (size > 60) size = 60;
-      int bottom = MID + h / 2;
-      if (e.dying) {
-        // лопается: расходящиеся кольца
-        float k = 1.0f - (float)(e.dieUntil - c.now) / 300.0f;
-        int rr = (int)(size / 2 * (0.3f + k));
-        if (rr > 0) g.drawCircle(sx, bottom - size / 2, rr, SSD1306_WHITE);
-        if (rr > 3) g.drawCircle(sx, bottom - size / 2, rr / 2, SSD1306_WHITE);
-        continue;
+    // ---- идут: видят — напрямую, нет — по карте расстояний ----
+    float tx = v.x, ty = v.y;
+    if (!sees || d > 5) {
+      int fx = (int)f.x, fy = (int)f.y;
+      uint8_t best = path[fy * MW + fx];
+      const int ox[4] = { 1, -1, 0, 0 }, oy[4] = { 0, 0, 1, -1 };
+      for (int i = 0; i < 4; i++) {
+        int nx = fx + ox[i], ny = fy + oy[i];
+        if (cellAt(nx, ny)) continue;
+        uint8_t nd = path[ny * MW + nx];
+        if (nd < best) { best = nd; tx = nx + 0.5f; ty = ny + 0.5f; }
       }
-      bool flash = (c.now < e.hitUntil) && ((c.now / 40) & 1);
-      if (flash) continue;
-      drawScaled(g, SPR_DEMON, 16, 16, sx, bottom, size, zbuf, perp);
+    }
+    float mx = tx - f.x, my = ty - f.y;
+    float m = sqrtf(mx * mx + my * my);
+    if (m < 0.01f) return;
+    float step = (k.speed + wave * 0.03f) * c.dt * (c.now < f.hitUntil ? 0.2f : 1.0f);
+    Ray::slide(f.x, f.y, mx / m * step, my / m * step, 0.2f, cellAt);
+    // не слипаемся в одну кучу
+    for (auto& o : foes) {
+      if (!o.on || o.dying || &o == &f) continue;
+      float ax = f.x - o.x, ay = f.y - o.y;
+      float a = fabsf(ax) + fabsf(ay);
+      if (a > 0.7f || a < 0.001f) continue;
+      Ray::slide(f.x, f.y, ax / a * 0.6f * c.dt, ay / a * 0.6f * c.dt, 0.2f, cellAt);
     }
   }
 
-  // ---- стрелки у краёв: демон вне поля зрения ----
-  for (auto& e : foes) {
-    if (!e.active || e.dying) continue;
-    float dx = e.x - px, dy = e.y - py;
-    float dist = sqrtf(dx * dx + dy * dy);
-    float rel = atan2f(dy, dx) - ang;
-    while (rel > 3.14159f) rel -= 6.28318f;
-    while (rel < -3.14159f) rel += 6.28318f;
-    if (fabsf(rel) <= FOV / 2) continue;
-    int sz = dist < 2.0f ? 6 : (dist < 5.0f ? 4 : 3);
-    bool blink = dist < 1.5f && ((c.now / 100) & 1);
-    if (blink) continue;
-    if (rel > 0) g.fillTriangle(127, MID, 127 - sz, MID - sz, 127 - sz, MID + sz, SSD1306_WHITE);
-    else         g.fillTriangle(0, MID, sz, MID - sz, sz, MID + sz, SSD1306_WHITE);
-    if (fabsf(rel) > 2.4f) {   // почти за спиной — стрелка и снизу
-      int bx = rel > 0 ? 110 : 18;
-      g.fillTriangle(bx, 62, bx - 3, 58, bx + 3, 58, SSD1306_WHITE);
+  void fireball(float x, float y, float a) {
+    for (auto& b : balls) {
+      if (b.on) continue;
+      b.on = true;
+      b.x = x;
+      b.y = y;
+      b.vx = cosf(a) * 3.0f;
+      b.vy = sinf(a) * 3.0f;
+      return;
     }
   }
 
-  // ---- прицел ----
-  g.drawFastHLine(62, MID, 5, SSD1306_WHITE);
-  g.drawFastVLine(64, MID - 2, 5, SSD1306_WHITE);
-
-  // ---- дробовик с отдачей и вспышкой ----
-  int kick = (c.now < muzzleUntil) ? 3 : 0;
-  int gx = 70, gy = 64 - 16 + kick;
-  g.drawBitmap(gx, gy, SPR_SHOTGUN, 24, 16, SSD1306_WHITE);
-  if (c.now < muzzleUntil) {
-    int fx = gx + 11, fy = gy - 2;
-    g.drawLine(fx - 5, fy - 4, fx + 5, fy + 2, SSD1306_WHITE);
-    g.drawLine(fx + 5, fy - 4, fx - 5, fy + 2, SSD1306_WHITE);
-    g.drawFastVLine(fx, fy - 6, 8, SSD1306_WHITE);
-    g.drawFastHLine(fx - 6, fy - 1, 12, SSD1306_WHITE);
+  void updateBalls(Ctx& c) {
+    for (auto& b : balls) {
+      if (!b.on) continue;
+      b.x += b.vx * c.dt;
+      b.y += b.vy * c.dt;
+      if (cellAt((int)b.x, (int)b.y)) { b.on = false; continue; }
+      float dx = b.x - v.x, dy = b.y - v.y;
+      if (dx * dx + dy * dy < 0.16f) { b.on = false; hurt(10, b.x - b.vx, b.y - b.vy, c); }
+    }
   }
 
-  // ---- укус: рамка по краю сцены ----
-  if (c.now < hurtUntil) g.drawRect(0, SCENE_Y0, OLED_WIDTH, SCENE_H, SSD1306_WHITE);
-
-  // ---- баннер волны ----
-  if (c.now < waveBannerUntil) {
-    char w[12];
-    snprintf(w, sizeof w, "ВОЛНА %d", wave);
-    int tw = Display::textWidth(w, 2);
-    g.fillRect(64 - tw / 2 - 3, MID - 9, tw + 6, 18, SSD1306_BLACK);
-    g.drawRect(64 - tw / 2 - 3, MID - 9, tw + 6, 18, SSD1306_WHITE);
-    d.textCentered(MID - 7, w, 2);
+  void drop(float x, float y, uint8_t kind, uint32_t now) {
+    for (auto& i : items) {
+      if (i.on) continue;
+      i.on = true;
+      i.x = x;
+      i.y = y;
+      i.kind = kind;
+      i.until = now + 14000;
+      return;
+    }
   }
 
-  d.flush();
-}
+  void updateItems(Ctx& c) {
+    for (auto& i : items) {
+      if (!i.on) continue;
+      if (c.now >= i.until) { i.on = false; continue; }
+      float dx = i.x - v.x, dy = i.y - v.y;
+      if (dx * dx + dy * dy > 0.42f) continue;
+      i.on = false;
+      c.out.sfx(Sfx::Pickup);
+      if (i.kind == 0) { hp = min(100, hp + 25); announce("+25", c.now, 700); c.fx.flash(rgb(0, 160, 60), 200); }
+      else { rageUntil = c.now + RAGE_MS; announce("ЯРОСТЬ!", c.now, 1100); c.fx.flash(rgb(255, 60, 0), 300); }
+    }
+  }
+
+  // ---------------- лента: радар ----------------
+  void render(Ctx& c) {
+    LedStrip& L = c.leds;
+    L.clear();
+    for (int i = 0; i < RING.len; i++) L.set(RING, i, rgb(4, 2, 3));
+    L.set(RING, Gfx::ringAt(-1.8f), rgb(16, 16, 20));       // верх кольца — куда смотрю
+    L.set(RING, Gfx::ringAt(-1.3f), rgb(16, 16, 20));
+    for (auto& i : items) {
+      if (!i.on) continue;
+      float rel = atan2f(i.y - v.y, i.x - v.x) - v.a;
+      L.add(RING, Gfx::ringAt(rel - 1.5708f), i.kind ? rgb(120, 0, 160) : rgb(0, 90, 40));
+    }
+    for (auto& f : foes) {
+      if (!f.on || f.dying) continue;
+      float dx = f.x - v.x, dy = f.y - v.y;
+      float d = sqrtf(dx * dx + dy * dy);
+      float k = 1.0f - (d - 1.0f) / 9.0f;
+      k = k < 0.12f ? 0.12f : k > 1 ? 1 : k;
+      uint8_t b = (uint8_t)(30 + 225 * k * k);
+      if (d < 1.6f && ((c.now / 80) & 1)) b = 30;
+      L.add(RING, Gfx::ringAt(atan2f(dy, dx) - v.a - 1.5708f), colScale(f.kind == BOSS ? rgb(255, 60, 0) : rgb(255, 0, 0), b));
+    }
+    Color life = colLerp(rgb(255, 0, 0), rgb(0, 220, 60), (uint8_t)(hp * 255 / 100));
+    L.fill(CORE, colScale(life, (uint8_t)(c.now < hurtUntil ? 255 : 70)));
+    // рукава: синий — сколько врагов осталось, зелёный — здоровье; выстрел
+    // заливает оба оранжевым
+    int left = toSpawn + alive();
+    for (int i = 0; i < 8; i++) {
+      L.set(ARM_P1, i, i < (hp * 8 + 99) / 100 ? colScale(life, 90) : rgb(4, 2, 2));
+      L.set(ARM_P2, i, i < left ? rgb(110, 0, 0) : rgb(4, 2, 2));
+    }
+    if (rage(c.now)) {
+      uint8_t b = (uint8_t)(60 + sin8((uint8_t)(c.now / 2)) / 2);
+      for (int i = 0; i < 8; i++) { L.add(ARM_P1, i, colScale(rgb(160, 0, 160), b)); L.add(ARM_P2, i, colScale(rgb(160, 0, 160), b)); }
+    }
+    if (c.now < muzzleUntil) {
+      for (int i = 0; i < 8; i++) {
+        Color fl = colScale(rgb(255, 150, 30), (uint8_t)(60 + i * 26));
+        L.add(ARM_P1, i, fl);
+        L.add(ARM_P2, i, fl);
+      }
+      L.fill(CORE, rgb(255, 220, 140));
+    }
+  }
+
+  // ---------------- экран ----------------
+  void face(Adafruit_SSD1306& g, uint32_t now) const {
+    const int x = 56;
+    bool hit = now < hurtUntil;
+    int look = hit ? lookSide * 2 : (now / 1400) % 5 == 1 ? -1 : (now / 1400) % 5 == 3 ? 1 : 0;
+    g.fillRoundRect(x, 0, 16, 16, 4, SSD1306_WHITE);
+    // брови сдвигаются от злости
+    bool angry = rage(now) || now < muzzleUntil + 200;
+    for (int s = 0; s < 2; s++) {
+      int ex = x + (s ? 9 : 4) + look;
+      if (hit) { g.drawLine(ex, 5, ex + 2, 7, SSD1306_BLACK); g.drawLine(ex, 7, ex + 2, 5, SSD1306_BLACK); }
+      else     { g.fillRect(ex, 5, 3, hp < 30 ? 1 : 3, SSD1306_BLACK); if (!angry) g.drawPixel(ex + 1, 6, SSD1306_WHITE); }
+      if (angry) g.drawLine(s ? ex + 3 : ex - 1, 2, s ? ex : ex + 2, 4, SSD1306_BLACK);
+    }
+    if (hit)          g.fillRect(x + 6 + look / 2, 10, 4, 4, SSD1306_BLACK);
+    else if (hp > 66) { g.drawFastHLine(x + 4, 11, 8, SSD1306_BLACK); g.drawPixel(x + 3, 10, SSD1306_BLACK); g.drawPixel(x + 12, 10, SSD1306_BLACK); }
+    else if (hp > 33) g.drawFastHLine(x + 4, 12, 8, SSD1306_BLACK);
+    else              { g.drawFastHLine(x + 5, 11, 6, SSD1306_BLACK); g.drawPixel(x + 4, 12, SSD1306_BLACK); g.drawPixel(x + 11, 12, SSD1306_BLACK); }
+    if (hp <= 50) { g.drawFastVLine(x + 13, 6, 6, SSD1306_BLACK); g.drawFastVLine(x + 2, 8, 3, SSD1306_BLACK); }
+    if (hp <= 25) { g.drawFastVLine(x + 11, 1, 3, SSD1306_BLACK); g.drawFastVLine(x + 5, 13, 2, SSD1306_BLACK); }
+  }
+
+  void gun(Adafruit_SSD1306& g, uint32_t now) const {
+    int kick = now < muzzleUntil ? 4 : now < muzzleUntil + 80 ? 2 : 0;
+    int gx = 52 + (int)(sinf(dist * 3.0f) * walk * 1.2f);
+    int gy = 46 + kick + (int)(fabsf(cosf(dist * 3.0f)) * walk * 0.8f);
+    if (now < muzzleUntil) {
+      int cx = gx + 12, cy = gy - 2;
+      g.fillCircle(cx, cy, 6, SSD1306_BLACK);
+      g.fillCircle(cx, cy, 4, SSD1306_WHITE);
+      for (int a = 0; a < 8; a++) {
+        float t = a * 0.7854f + 0.4f;
+        g.drawLine(cx, cy, cx + (int)(cosf(t) * 9), cy + (int)(sinf(t) * 7), SSD1306_WHITE);
+      }
+    }
+    for (int r = 0; r < 20; r++) {
+      if (gy + r > 63) break;
+      uint32_t bits = GUN[r];
+      int a = 0, b = 23;
+      while (!(bits & (0x800000UL >> a))) a++;
+      while (!(bits & (0x800000UL >> b))) b--;
+      g.drawFastHLine(gx + a - 1, gy + r, b - a + 3, SSD1306_BLACK);
+      for (int i = a; i <= b; i++) if (bits & (0x800000UL >> i)) g.drawPixel(gx + i, gy + r, SSD1306_WHITE);
+    }
+  }
+
+  void oled(Ctx& c) {
+    if (!c.dpy.ready()) return;
+    Adafruit_SSD1306& g = c.dpy.gfx();
+    uint8_t* buf = g.getBuffer();
+    c.dpy.clear();
+    int bob = (int)lroundf(sinf(dist * 6.0f) * walk * 0.5f);
+    Ray::scene(buf, v, cellAt, z, bob);
+
+    // звёзды над стенами: по ним видно, что повернулся
+    for (int i = 0; i < 18; i++) {
+      float rel = Ray::wrap(i * 0.3491f + (i & 1) * 0.11f - v.a);
+      if (fabsf(rel) > 0.62f) continue;
+      int x = 64 + (int)(rel * 103.0f), y = Ray::Y0 + 1 + (i * 7) % 13;
+      if (x < 0 || x > 127 || Ray::HORIZON + bob - (int)(Ray::WALL_H * 0.5f / z[x]) <= y) continue;
+      Gfx::pixel(buf, x, y);
+    }
+
+    // ---- дальние первыми ----
+    struct Item2 { float d; int8_t what, idx; };
+    Item2 order[20];
+    int n = 0;
+    auto put = [&](float x, float y, int what, int idx) {
+      float dx = x - v.x, dy = y - v.y;
+      float d = dx * dx + dy * dy;
+      int k = n++;
+      while (k > 0 && order[k - 1].d < d) { order[k] = order[k - 1]; k--; }
+      order[k] = { d, (int8_t)what, (int8_t)idx };
+    };
+    for (int i = 0; i < 9; i++) if (foes[i].on) put(foes[i].x, foes[i].y, 0, i);
+    for (int i = 0; i < 6; i++) if (balls[i].on) put(balls[i].x, balls[i].y, 1, i);
+    for (int i = 0; i < 5; i++) if (items[i].on) put(items[i].x, items[i].y, 2, i);
+    for (int k = 0; k < n; k++) {
+      int i = order[k].idx;
+      if (order[k].what == 0) drawFoe(g, buf, foes[i], i, bob, c.now);
+      else if (order[k].what == 1) drawBall(g, balls[i], bob, c.now);
+      else if (items[i].until - c.now > 3000 || ((c.now / 120) & 1))
+        Ray::sprite(buf, v, z, items[i].x, items[i].y, items[i].kind ? SPR_SKULL : SPR_MEDKIT, 0.42f, 0.03f, bob);
+    }
+
+    float depth;
+    if (aimed(depth)) {                                      // захват цели
+      const int hx = 64, hy = Ray::HORIZON;
+      g.drawFastHLine(hx - 7, hy, 4, SSD1306_WHITE);
+      g.drawFastHLine(hx + 4, hy, 4, SSD1306_WHITE);
+      g.drawFastVLine(hx, hy - 7, 4, SSD1306_WHITE);
+    }
+    gun(g, c.now);
+    if (c.now < hurtUntil) {
+      g.drawRect(0, 16, 128, 48, SSD1306_WHITE);
+      if (lookSide >= 0) g.fillRect(122, 16, 6, 48, SSD1306_WHITE);
+      if (lookSide <= 0) g.fillRect(0, 16, 6, 48, SSD1306_WHITE);
+    }
+    if (c.now < sayUntil) {
+      int w = Display::textWidth(say, 1) + 8;
+      g.fillRect(64 - w / 2, 19, w, 11, SSD1306_WHITE);
+      g.setTextColor(SSD1306_BLACK);
+      c.dpy.textCentered(21, say, 1);
+      g.setTextColor(SSD1306_WHITE);
+    }
+
+    // ---- жёлтая полоса ----
+    char t[48];
+    snprintf(t, sizeof t, "%d", hp);
+    c.dpy.text(0, 0, t, 2);
+    face(g, c.now);
+    snprintf(t, sizeof t, "%d", run.score);
+    c.dpy.text(OLED_WIDTH - Display::textWidth(t, 1), 0, t, 1);
+    snprintf(t, sizeof t, "ВОЛНА %d", wave);
+    c.dpy.text(OLED_WIDTH - Display::textWidth(t, 1), 8, t, 1);
+    c.dpy.flush();
+  }
+
+  void drawFoe(Adafruit_SSD1306& g, uint8_t* buf, const Foe& f, int i, int bob, uint32_t now) {
+    const KindInfo& k = KINDS[f.kind];
+    if (f.dying) {
+      int sx;
+      float depth;
+      if (!Ray::project(v, f.x, f.y, sx, depth)) return;
+      int col = sx < 0 ? 0 : sx > 127 ? 127 : sx;
+      if (z[col] < depth) return;
+      float t = 1.0f - (float)(f.dieUntil - now) / 320.0f;
+      int r = (int)(Ray::WALL_H * k.size / depth * (0.15f + 0.45f * t));
+      int cy = Ray::HORIZON + bob + (int)(Ray::WALL_H * (0.5f - k.size * 0.5f - k.lift) / depth);
+      for (int a = 0; a < 14; a++) {                        // разлетается ошмётками
+        float an = a * 0.4488f + i;
+        int q = 1 + (int)((1.0f - t) * 3.0f);
+        int x = sx + (int)(cosf(an) * r), y = cy + (int)(sinf(an) * r * 0.9f + t * t * 14.0f);
+        if (y > 16) g.fillRect(x, y, q, q, SSD1306_WHITE);
+      }
+      return;
+    }
+    float lift = k.lift;
+    if (f.kind == EYE) lift += 0.05f * sinf(now * 0.005f + i);
+    bool step = ((now / (f.kind == PIG ? 130 : 210) + i) & 1) != 0;
+    if (now < f.hitUntil && ((now / 40) & 1)) return;        // мигает от попадания
+    Ray::sprite(buf, v, z, f.x, f.y, step ? k.a : k.b, k.size, lift, bob);
+  }
+
+  void drawBall(Adafruit_SSD1306& g, const Ball& b, int bob, uint32_t now) {
+    int sx;
+    float depth;
+    if (!Ray::project(v, b.x, b.y, sx, depth)) return;
+    if (sx < 0 || sx > 127 || z[sx] < depth) return;
+    int r = (int)(8.0f / depth) + 1;
+    int y = Ray::HORIZON + bob + (int)(4.0f / depth);
+    g.fillCircle(sx, y, r + 1, SSD1306_BLACK);
+    g.fillCircle(sx, y, r, SSD1306_WHITE);
+    if (r > 2 && ((now / 60) & 1)) g.fillCircle(sx, y, r / 2, SSD1306_BLACK);
+  }
+};
+
+DoomGame s_game;
+}  // namespace
+
+Game* gameDoom() { return &s_game; }

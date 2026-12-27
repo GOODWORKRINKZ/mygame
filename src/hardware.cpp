@@ -67,14 +67,33 @@ uint8_t tri8(uint8_t theta) {
 //  LedStrip
 // ============================================================
 
-static uint8_t GAMMA8[256];
+// Гамма в 16 битах. Раньше гамма считалась в 8 битах, а потом библиотека
+// NeoPixel ещё раз умножала на яркость 80/255 — и всё, что темнее ~25 из
+// 255, округлялось в ноль: сетка поля, тусклые рукава, подсказки и "куда
+// прилетит мяч" на реальной ленте просто не горели.
+static uint16_t GAMMA16[256];
 
 static void buildGamma() {
   for (int i = 0; i < 256; i++) {
-    float v = powf(i / 255.0f, 1.9f) * 255.0f + 0.5f;
-    uint8_t g = (uint8_t)v;
-    if (i > 0 && g == 0) g = 1;   // не гасим самые тусклые оттенки полностью
-    GAMMA8[i] = g;
+#if LED_GAMMA
+    GAMMA16[i] = (uint16_t)(powf(i / 255.0f, 1.9f) * 65535.0f + 0.5f);
+#else
+    GAMMA16[i] = (uint16_t)(i * 257);
+#endif
+  }
+}
+
+// limit — доля 0..256: общая яркость, уже урезанная ограничителем тока.
+// До единицы ШИМ тянем только самый яркий канал и тех, кто от него почти не
+// отстал: если поднимать каждый, тускло-красный (5, 0, 2) станет лиловым.
+void LedStrip::pwm(Color c, uint16_t limit, uint8_t out[3]) const {
+  const uint8_t v[3] = { colR(c), colG(c), colB(c) };
+  uint8_t top = max(v[0], max(v[1], v[2]));
+  for (int i = 0; i < 3; i++) {
+    uint32_t x = ((uint32_t)GAMMA16[v[i]] * limit) >> 8;       // 0..65535
+    uint32_t r = (x + 128) >> 8;
+    if (r == 0 && limit && top >= 2 && v[i] * 4 >= top * 3) r = 1;
+    out[i] = (uint8_t)(r > 255 ? 255 : r);
   }
 }
 
@@ -121,7 +140,8 @@ void LedStrip::begin() {
   }
 
   _strip.begin();
-  _strip.setBrightness(LED_BRIGHTNESS);
+  _strip.setBrightness(255);        // яркостью управляем сами, см. channel()
+  _level = LED_LEVELS[LED_LEVEL_DEFAULT];
   _strip.clear();
   _strip.show();
   resetWall();
@@ -292,11 +312,13 @@ void LedStrip::fillRect(int col, int row, int w, int h, Color c) {
 
 void LedStrip::rawPixel(int physical, Color c) {
   if (physical < 0 || physical >= LED_PHYSICAL_COUNT) return;
-#if LED_GAMMA
-  _strip.setPixelColor(physical, GAMMA8[colR(c)], GAMMA8[colG(c)], GAMMA8[colB(c)]);
-#else
-  _strip.setPixelColor(physical, colR(c), colG(c), colB(c));
-#endif
+  uint8_t rgb3[3];
+  pwm(c, (uint16_t)_level + 1, rgb3);
+  // тесты заливают ленту целиком и мимо show(): держим каждый диод в своей доле
+  const int share = (LED_MAX_MA - LED_PHYSICAL_COUNT) * 255 / 20 / LED_PHYSICAL_COUNT;
+  int sum = rgb3[0] + rgb3[1] + rgb3[2];
+  if (sum > share) for (uint8_t& v : rgb3) v = (uint8_t)(v * share / sum);
+  _strip.setPixelColor(physical, rgb3[0], rgb3[1], rgb3[2]);
 }
 
 void LedStrip::rawFill(Color c) {
@@ -304,7 +326,26 @@ void LedStrip::rawFill(Color c) {
 }
 
 void LedStrip::show() {
-  for (int p = 0; p < LED_PHYSICAL_COUNT; p++) rawPixel(p, _buf[p]);
+  // Сколько попросил бы кадр: ~20 мА на канал при 255 плюс ~1 мА на корпус.
+  uint16_t k = (uint16_t)_level + 1;
+  uint32_t sum = 0;
+  uint8_t rgb3[3];
+  for (int p = 0; p < LED_PHYSICAL_COUNT; p++) {
+    pwm(_buf[p], k, rgb3);
+    sum += rgb3[0] + rgb3[1] + rgb3[2];
+  }
+  const uint32_t idle = LED_PHYSICAL_COUNT;
+  uint32_t ma = idle + sum * 20 / 255;
+  if (ma > LED_MAX_MA) {
+    k = (uint16_t)((uint32_t)k * (LED_MAX_MA - idle) / (ma - idle));
+    if (k < 1) k = 1;
+    ma = LED_MAX_MA;
+  }
+  _lastMa = (uint16_t)ma;
+  for (int p = 0; p < LED_PHYSICAL_COUNT; p++) {
+    pwm(_buf[p], k, rgb3);
+    _strip.setPixelColor(p, rgb3[0], rgb3[1], rgb3[2]);
+  }
   _strip.show();
 }
 
@@ -375,6 +416,7 @@ void Display::begin() {
   }
   _oled.clearDisplay();
   _oled.display();
+  memset(_shown, 0, sizeof _shown);
   _oled.setTextColor(SSD1306_WHITE);
   _oled.setTextWrap(false);
   _oled.setFont(&FontRu5x7);
@@ -382,8 +424,8 @@ void Display::begin() {
 
 // Строки в коде — UTF-8. Шрифт FontRu5x7 индексируется однобайтовыми кодами:
 // ASCII как есть, а кириллица А..Я (U+0410..U+042F) — кодами 0x80..0x9F
-// (см. include/font_ru.h). Строчные буквы и "Ё" не поддерживаются — весь
-// интерфейс на экране пишется ЗАГЛАВНЫМИ.
+// (см. include/font_ru.h), Ё — 0xA0. Строчных в шрифте нет: поднимаем в
+// заглавные, чтобы забытая строчная не превращалась в "?".
 static int utf8ToFontCodes(const char* s, uint8_t* out, int cap) {
   int n = 0;
   while (*s && n < cap - 1) {
@@ -399,7 +441,9 @@ static int utf8ToFontCodes(const char* s, uint8_t* out, int cap) {
       cp = '?';
       s += 1;
     }
-    if (cp >= 0x0410 && cp <= 0x042F) out[n++] = (uint8_t)(0x80 + (cp - 0x0410));
+    if (cp >= 0x0430 && cp <= 0x044F) cp -= 0x20;             // а..я -> А..Я
+    if (cp == 0x0401 || cp == 0x0451) out[n++] = 0xA0;        // Ё, ё
+    else if (cp >= 0x0410 && cp <= 0x042F) out[n++] = (uint8_t)(0x80 + (cp - 0x0410));
     else if (cp < 0x80)               out[n++] = (uint8_t)cp;
     else                               out[n++] = '?';
   }
@@ -411,8 +455,9 @@ void Display::clear() { _oled.clearDisplay(); }
 
 // Кадр не отправляется целиком: display() у Adafruit держит шину ~25 мс,
 // и всё это время loop() стоит — кнопки не опрашиваются, короткий тап
-// теряется. Вместо этого снимаем копию кадра и отдаём её pump()'у по
-// 127 байт за вызов (одна I2C-транзакция, ~3 мс).
+// теряется. Вместо этого снимаем копию кадра, и pump() за каждый вызов
+// досылает один отрезок (до 127 байт, ~3 мс), отличающийся от того, что
+// уже на стекле: табло и рамки почти не меняются, и сцена успевает 30 к/с.
 void Display::flush() {
   if (!_ok) return;
   uint32_t now = millis();
@@ -422,44 +467,70 @@ void Display::flush() {
   memcpy(_tx, _oled.getBuffer(), FRAME_BYTES);
   _txPos = 0;
   _txLeft = FRAME_BYTES;
-  _txHeaderSent = false;
+}
+
+bool Display::ready() const {
+  return _ok && _power && _txLeft == 0 && millis() - _lastFlush >= OLED_MIN_MS;
+}
+
+void Display::command(const uint8_t* c, uint8_t n) {
+  Wire.setClock(400000);
+  Wire.beginTransmission(_addr);
+  Wire.write((uint8_t)0x00);
+  Wire.write(c, n);
+  Wire.endTransmission();
+}
+
+void Display::setPower(bool on) {
+  if (!_ok || _power == on) return;
+  _power = on;
+  uint8_t c = on ? SSD1306_DISPLAYON : SSD1306_DISPLAYOFF;
+  command(&c, 1);
+}
+
+void Display::setContrast(uint8_t v) {
+  if (!_ok) return;
+  const uint8_t c[2] = { SSD1306_SETCONTRAST, v };
+  command(c, 2);
 }
 
 void Display::pump() {
   if (!_ok || _txLeft == 0) return;
 
-  if (!_txHeaderSent) {
-    // Adafruit после каждой своей транзакции возвращает шину на 100 кГц
-    // (TRANSACTION_END -> clkAfter). Нам нужны 400 кГц, иначе кадр идёт
-    // ~100 мс и не успевает дойти до нижних страниц между flush().
-    Wire.setClock(400000);
-    // Адресное окно на весь экран: страницы 0..7, столбцы 0..127.
-    Wire.beginTransmission(_addr);
-    Wire.write((uint8_t)0x00);                 // далее команды
-    Wire.write((uint8_t)SSD1306_PAGEADDR);
-    Wire.write((uint8_t)0x00);
-    Wire.write((uint8_t)0xFF);
-    Wire.write((uint8_t)SSD1306_COLUMNADDR);
-    Wire.write((uint8_t)0x00);
-    Wire.write((uint8_t)(OLED_WIDTH - 1));
-    Wire.endTransmission();
-    _txHeaderSent = true;
-    return;
-  }
+  // ищем следующий байт, который отличается от того, что на стекле
+  uint16_t end = FRAME_BYTES;
+  uint16_t i = _txPos;
+  while (i < end && _tx[i] == _shown[i]) i++;
+  if (i >= end) { _txPos = 0; _txLeft = 0; return; }
 
-  uint16_t n = _txLeft < CHUNK ? _txLeft : CHUNK;
+  // тянем отрезок в пределах страницы; короткие совпадения (< 8 байт)
+  // дешевле переслать, чем открывать новое окно
+  uint16_t pageEnd = (uint16_t)((i / OLED_WIDTH + 1) * OLED_WIDTH);
+  uint16_t last = i;
+  for (uint16_t k = i + 1; k < pageEnd && k - i < CHUNK && k - last <= 8; k++)
+    if (_tx[k] != _shown[k]) last = k;
+  uint16_t n = (uint16_t)(last - i + 1);
+
+  // Adafruit после своих транзакций возвращает шину на 100 кГц
+  uint8_t page = (uint8_t)(i / OLED_WIDTH), col = (uint8_t)(i % OLED_WIDTH);
+  const uint8_t win[6] = { SSD1306_PAGEADDR, page, 7, SSD1306_COLUMNADDR, col, OLED_WIDTH - 1 };
+  command(win, 6);
   Wire.beginTransmission(_addr);
   Wire.write((uint8_t)0x40);                   // далее данные
-  Wire.write(_tx + _txPos, n);
+  Wire.write(_tx + i, n);
   Wire.endTransmission();
-  _txPos  += n;
-  _txLeft -= n;
+  memcpy(_shown + i, _tx + i, n);
+  _txPos = (uint16_t)(i + n);
+  _txLeft = (uint16_t)(FRAME_BYTES - _txPos);
 }
 
 void Display::flushNow() {
   if (!_ok) return;
   _txLeft = 0;                                 // недосланный кадр больше не нужен
   _lastFlush = millis();
+  const uint8_t win[6] = { SSD1306_PAGEADDR, 0, 7, SSD1306_COLUMNADDR, 0, OLED_WIDTH - 1 };
+  command(win, 6);
+  memcpy(_shown, _oled.getBuffer(), FRAME_BYTES);
   _oled.display();
 }
 
@@ -530,7 +601,8 @@ void Output::begin() {
 
 void Output::writeTone(uint16_t freq, uint8_t duty) {
 #if SOUND_ENABLED
-  if (freq == 0) { BUZZ_DUTY(0); return; }
+  duty = (uint8_t)(((uint16_t)duty * VOLUME_SCALE[_volume]) / 255);
+  if (freq == 0 || duty == 0) { BUZZ_DUTY(0); return; }
   BUZZ_TONE(freq);
   BUZZ_DUTY(duty);
 #else
@@ -652,7 +724,7 @@ void Output::update() {
       } else if (_vibroLeft) {
         _vibroLeft--;
 #if VIBRO_ENABLED
-        digitalWrite(PIN_VIBRO, HIGH);
+        if (_vibroOnFlag) digitalWrite(PIN_VIBRO, HIGH);
 #endif
         _vibroState = true;
         _vibroNext = now + _vibroOn;
