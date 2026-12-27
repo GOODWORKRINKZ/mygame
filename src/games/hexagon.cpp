@@ -8,7 +8,9 @@
 //  Стены сходятся к центру, ты — стрелка на орбите вокруг него.
 //  СИНЯЯ крутит влево, ЗЕЛЁНАЯ вправо, больше ничего не нужно.
 //  Мир вертится, пульсирует в такт и раз в несколько секунд меняет
-//  направление. Каждая ступень быстрее предыдущей.
+//  направление. Каждая ступень быстрее предыдущей. Первые секунды —
+//  разминка: щели в полкруга и стены пореже. Без неё новичок погибал
+//  на первой же стене, не успев понять, чем управляет.
 //
 //  Кольцо матрицы показывает ближайшую стену в том же повороте, что и
 //  экран: цвет — стена, темно — щель, белое — ты. Боковым зрением
@@ -21,6 +23,7 @@ const float R_ME = 10.5f, R_CORE = 6.0f, R_FAR = 76.0f;
 const float TURN = 5.6f;                      // рад/с
 const float SECT = 1.0471976f;                // 60 градусов
 const int   MAX_WALLS = 10;
+const float WARM_UP = 12.0f;                  // секунд разминки
 
 struct Step { uint16_t at; const char* name; float v; float spin; };
 const Step STEPS[] = {                        // at — десятые доли секунды
@@ -174,6 +177,14 @@ private:
     qn = qi = 0;
     int g = (int)random(6), d = random(2) ? 1 : 5;
     auto gap = [](int s) { return (uint8_t)(0x3F & ~(1 << (s % 6))); };
+    if (time < WARM_UP * 0.75f) {                            // щель в три сектора, потом в два
+      bool half = time < WARM_UP * 0.4f;
+      for (int i = 0; i < 2; i++) {
+        int s = g + i * d * 2;
+        push((uint8_t)(gap(s) & gap(s + 1) & (half ? gap(s + 2) : 0x3F)), i ? 2 : 3);
+      }
+      return;
+    }
     int kind = (int)random(level < 1 ? 3 : level < 3 ? 5 : 6);
     switch (kind) {
       case 0: push(gap(g), 3); push(gap(g + 3), 3); break;                       // щель напротив
@@ -198,7 +209,7 @@ private:
     qi++;
     float need = qi < qn ? space[qi] : 3.0f;
     // время на перебежку + запас на реакцию, переведённые в путь стены
-    untilNext = TH + v * (need * SECT / TURN + 0.20f);
+    untilNext = TH + v * (need * SECT / TURN + 0.20f + 0.5f * max(0.0f, 1.0f - time / WARM_UP));
     if (untilNext < TH * 1.6f) untilNext = TH * 1.6f;
   }
 

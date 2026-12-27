@@ -112,7 +112,7 @@ private:
   float centre(const Pipe& p, uint32_t now) const { return p.gy + p.amp * sinf(now * 0.0017f + p.ph); }
 
   void fill(Pipe& p, int order) {
-    int g = 29 - (passed + order) / 4;
+    int n = passed + order, g = n < 4 ? 37 - n * 2 : 29 - n / 4;             // первые четыре — пошире
     p.gap = (uint8_t)(g < 20 ? 20 : g);
     p.amp = passed + order >= 14 ? min(10.0f, 3.0f + (passed - 10) * 0.25f) : 0;
     p.ph = random(628) / 100.0f;
