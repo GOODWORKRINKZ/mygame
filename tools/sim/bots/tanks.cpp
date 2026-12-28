@@ -22,7 +22,7 @@ static void bot(BotIo& io) {
   static uint32_t until[2] = {0, 0}, rest[2] = {0, 0};
   bool* b[2] = { &io.p1, &io.p2 };
   for (int p = 0; p < 2; p++) {
-    if (*b[p]) { if (io.ms >= until[p]) { *b[p] = false; rest[p] = io.ms + 250; } continue; }
+    if (*b[p]) { if (io.ms >= until[p]) { *b[p] = false; rest[p] = io.ms + 250 + (uint32_t)(human.clumsy() * 450); } continue; }
     if (io.ms < rest[p]) continue;
     if (clear(g, p, g.tank[p].ang + random(-8, 9) / 100.0f)) { *b[p] = true; until[p] = io.ms + 70; continue; }
     // линии нет — едет туда, где просторно и ближе к врагу

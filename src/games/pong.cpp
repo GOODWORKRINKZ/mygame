@@ -97,6 +97,21 @@ public:
     oled(c);
   }
 
+  // Консоль ведёт ракетку за мячом и после каждого удара заново решает, на
+  // сколько промахнётся: чем длиннее розыгрыш, тем больше.
+  bool cpu(int p, Ctx& c) override {
+    CpuMind& me = mind[p];
+    if (me.seen != (uint32_t)rally) {
+      me.seen = (uint32_t)rally;
+      me.err = random(-100, 101) / 100.0f * (rival.scale(13, 4.5f) + rally * rival.scale(0.9f, 0.4f));
+    }
+    if (!me.think(c.now, (uint32_t)rival.scale(130, 30))) return me.down;
+    bool mine = p == 0 ? vx > 0 : vx < 0;
+    float want = mine ? by + me.err : AH / 2;
+    me.down = y[p] + PAD_H / 2 + v[p] * 0.07f > want;
+    return me.down;
+  }
+
 private:
   Match    m;
   float    y[2] = {17, 17}, v[2] = {0, 0};      // верх ракетки; 0 зелёный справа, 1 синий слева

@@ -88,6 +88,20 @@ public:
     oled(c);
   }
 
+  // Консоль жмёт ровно, но сил у неё то больше, то меньше, и в каждом раунде
+  // по-разному.
+  bool cpu(int p, Ctx& c) override {
+    CpuMind& me = mind[p];
+    if (me.seen != startAt) { me.seen = startAt; me.planAt = startAt + 200; me.err = (float)random(628) / 100.0f; }
+    me.busy(c.now);
+    if (c.now < me.planAt || !m.playing()) return me.down;
+    float rate = rival.scale(3.6f, 8.6f) * (1.0f + 0.25f * sinf(c.now * 0.0016f + me.err));     // нажатий в секунду
+    uint32_t period = (uint32_t)(1000.0f / rate);
+    me.press(c.now, period / 2, 0);
+    me.planAt = max(me.planAt + period, c.now);
+    return true;
+  }
+
 private:
   static const Note BOOST[3];
   Match    m;

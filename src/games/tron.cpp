@@ -18,8 +18,8 @@
 namespace {
 
 const int   AW = OLED_WIDTH, AH = Gfx::H, AY = Gfx::TOP;
-const float SPEED0 = 25.0f, SPEED_UP = 1.3f, SPEED_MAX = 46.0f;   // пикс/с
-const float TURN = 2.8f;                                          // рад/с
+const float SPEED0 = 17.0f, SPEED_UP = 0.7f, SPEED_MAX = 40.0f;   // пикс/с
+const float TURN = 3.2f;                                          // рад/с
 const uint32_t GAP_EVERY = 2300, GAP_LEN = 260;                   // мс
 
 const Note T_TRON[] = {
@@ -101,7 +101,50 @@ public:
     oled(c);
   }
 
+  // Консоль считает, где останется больше места: примеряет руль в обе стороны
+  // и продолжения «прямо» и «обратно». Слабая думает реже, видит ближе и путается.
+  bool cpu(int p, Ctx& c) override {
+    CpuMind& me = mind[p];
+    if (c.now < startAt || crashAt || !me.think(c.now, (uint32_t)rival.scale(330, 100))) return me.down;
+    static const int8_t SPLIT[4] = { 4, 9, 16, 28 };
+    const int far = (int)rival.scale(24, 60), fuss = (int)rival.scale(140, 20);
+    const int cs = (int)(cosf(TURN / speed) * 4096), sn = (int)(sinf(TURN / speed) * 4096);
+    const Ray from = ray(p), foe = ray(1 - p);
+    int room[2];
+    for (int side = 0; side < 2; side++) {
+      room[side] = (int)random(0, fuss) + (side == (int)me.down ? 3 : 0);
+      for (int split : SPLIT)
+        for (int back = 0; back < 2; back++) room[side] += survive(from, foe, cs, side ? sn : -sn, back, split, far);
+    }
+    me.down = room[1] > room[0];
+    return me.down;
+  }
+
 private:
+  struct Ray { int x, y, dx, dy; };            // точка и направление, 1/4096 пикселя
+  Ray ray(int p) const {
+    return { (int)(r[p].x * 4096), (int)(r[p].y * 4096), (int)(cosf(r[p].ang) * 4096), (int)(sinf(r[p].ang) * 4096) };
+  }
+  // Сколько пикселей проедет гонщик, повернув руль на split пикселей, а потом
+  // прямо или обратно (back). Путь соперника вперёд — уже стена. Считаем в
+  // целых: у C3 нет своей плавающей точки, а шагов тут под тысячу.
+  int survive(Ray q, const Ray& foe, int cs, int sn, bool back, int split, int far) const {
+    for (int s = 0; s < far; s++) {
+      if (s < split || back) {
+        int k = s < split ? sn : -sn, nx = (q.dx * cs - q.dy * k) >> 12;
+        q.dy = (q.dx * k + q.dy * cs) >> 12;
+        q.dx = nx;
+      }
+      q.x += q.dx;
+      q.y += q.dy;
+      if (solid((q.x + q.dx * 5 / 4 + 2048) >> 12, (q.y + q.dy * 5 / 4 + 2048) >> 12)) return s;
+      int rx = (q.x - foe.x) >> 8, ry = (q.y - foe.y) >> 8;                    // 1/16 пикселя
+      int along = (rx * foe.dx + ry * foe.dy) >> 12, off = (rx * foe.dy - ry * foe.dx) >> 12;
+      if (along > -48 && along < min(s + 6, 40) * 16 && abs(off) < 48) return s;
+    }
+    return far;
+  }
+
   Match    m;
   Rider    r[2];
   uint8_t  trail[3][AH][AW / 8];             // следы зелёного и синего; 2 — второй ряд синего, только для глаз
@@ -110,7 +153,7 @@ private:
 
   void newRound(uint32_t now) {
     memset(trail, 0, sizeof trail);
-    float dy = (float)random(-12, 13);
+    float dy = (random(2) ? 1 : -1) * (float)random(7, 14);   // по разным полосам: лоб в лоб не пускаем
     r[0] = { AW - 18.0f, AH / 2.0f + dy, 3.14159f, false, now + 3200, 0, 0 };   // зелёный справа
     r[1] = { 18.0f,      AH / 2.0f - dy, 0.0f,     false, now + 3200, 0, 0 };   // синий слева
     speed = SPEED0;

@@ -104,6 +104,28 @@ public:
     oled(c);
   }
 
+  // Консоль бьёт вразнобой и поднимает блок, если успела заметить удар.
+  // Слабая замечает каждый пятый и подолгу собирается с духом.
+  bool cpu(int p, Ctx& c) override {
+    CpuMind& me = mind[p];
+    if (c.now < startAt || !m.playing()) { me.planAt = 0; return false; }
+    bool busy = me.busy(c.now);
+    for (auto& s : punch) {
+      if (!s.on || s.owner == p || s.start == me.seen) continue;
+      me.seen = s.start;
+      me.planAt = random(100) < rival.scale(5, 80) ? s.start + (uint32_t)max(120.0f, rival.scale(235, 200) + gauss(35)) : 0;
+    }
+    if (me.planAt && c.now >= me.planAt) {
+      me.planAt = 0;
+      me.press(c.now, 270, 60);                              // держать до самого удара
+    } else if (!busy && !me.planAt && c.now >= me.thinkAt) {
+      bool open = c.now < man[1 - p].stun;                   // соперник в ступоре — наказать
+      if (man[p].power > ATTACK_COST) me.press(c.now, (uint32_t)random(50, 110), 40);
+      me.thinkAt = c.now + (uint32_t)(open ? rival.scale(900, 190) : random((int)rival.scale(2300, 350), (int)rival.scale(4000, 800)));
+    }
+    return me.down;
+  }
+
 private:
   struct Man   { int hp; float power; bool guard; uint32_t stun, cd, hurt, swing; };
   struct Punch { uint32_t start; int8_t owner; bool on; };

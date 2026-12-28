@@ -24,11 +24,12 @@ static void bot(BotIo& io) {
     charging[p] = false;
     if (closest < early[p]) {
       finger[p].press(io, *key[p], 60, 60);
-      early[p] = 1.6f + speed * botGauss(0.045f + 0.05f * (1 - io.skill));
+      early[p] = 1.6f + speed * botGauss(human.on() ? 0.025f : 0.045f + 0.05f * (1 - io.skill));
       continue;
     }
     if (io.ms < attackAt[p] || closest < 6) continue;
-    attackAt[p] = io.ms + (uint32_t)random(350, 1100);
+    if (human.on()) early[p] = random(100) < human.clumsy() * 22 ? -9 : 1.6f;       // засмотрелся — следующий снаряд прозевал
+    attackAt[p] = io.ms + (uint32_t)(random(350, 1100) * (1 + human.clumsy() * 0.8f));
     charging[p] = random(100) < 30;
     finger[p].press(io, *key[p], charging[p] ? CHARGE_MS + (uint32_t)random(20, 250) : (uint32_t)random(50, 100), 60);
   }

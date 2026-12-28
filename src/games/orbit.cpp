@@ -110,6 +110,17 @@ public:
     oled(c);
   }
 
+  // Консоль бьёт в середину зоны с человеческим разбросом: чем быстрее
+  // комета, тем дороже та же ошибка во времени.
+  bool cpu(int p, Ctx& c) override {
+    CpuMind& me = mind[p];
+    if (me.busy(c.now)) return me.down;
+    if (serveAt || !m.playing() || p == from) { me.seen = 0; return false; }
+    if (!me.seen) { me.seen = 1; me.err = speed * gauss(rival.scale(0.11f, 0.036f)); }
+    if (pos >= route.length() - 2.1f + me.err) me.press(c.now, 70, 160);
+    return me.down;
+  }
+
 private:
   Match    m;
   Route    route;

@@ -103,6 +103,26 @@ public:
     oled(c);
   }
 
+  // Консоль за рулём: держит середину, объезжает машины, ловит стрелки. Слабая
+  // виляет, реже крутит руль, не дожимает газ и замечает не каждую машину.
+  bool cpu(int p, Ctx& c) override {
+    CpuMind& me = mind[p];
+    if (!me.think(c.now, (uint32_t)rival.scale(210, 75))) return me.down;
+    const Car& q = car[p];
+    float want = road(mid, q.x + q.v * rival.scale(0.30f, 0.42f)) + rival.scale(9, 4) * sinf(c.now * 0.0011f + p * 2);
+    bool danger = false;
+    for (auto& t : traffic) {
+      if (!t.on || t.x < q.x - 6 || t.x > q.x + 62 || fabsf(t.y - q.y) > 11) continue;
+      if ((int)(t.y * 37 + p * 29) % 100 < rival.scale(40, 4)) continue;           // не заметил
+      want = t.y + (t.y > road(mid, t.x) ? -13 : 13);
+      danger = true;
+    }
+    for (auto& d : pads)
+      if (d.on && !danger && d.x > q.x + 8 && d.x < q.x + 60 && (int)(d.y * 53 + p * 17) % 100 < rival.scale(10, 80)) want = d.y;
+    me.down = q.y + q.vy * 0.16f > want;
+    return me.down;
+  }
+
 private:
   struct Car     { float x, y, vy, v; uint32_t hurt, boost; bool draft; };
   struct Traffic { float x, y, v; bool on; };
@@ -193,6 +213,7 @@ private:
     q.y += q.vy * c.dt;
 
     float want = pace;
+    if (rival.plays(p)) want *= rival.scale(0.92f, 1.0f);
     float off = fabsf(q.y - road(mid, q.x)) - (road(half, q.x) - CAR_W / 2);
     if (off > 0) {                                           // обочина тянет и трясёт
       want *= off > 6 ? 0.45f : 0.68f;

@@ -51,6 +51,17 @@ void card(Display& d, const Card& c, int dx, uint32_t now);
 // Окно паузы поверх замершей сцены.
 void pause(Display& d, const char* name);
 
+// «Кто играет?» перед игрой на двоих: каждый жмёт свою кнопку, пустое
+// место занимает консоль. Синий слева, зелёный справа, как сидят.
+struct Seats {
+  const char* title = "";
+  bool ready[2] = {false, false};    // 0 зелёный, 1 синий
+  int  cpuLevel = 1;                 // уровень консоли, если играть с ней
+  int  wait = -1;                    // 0..100 — сколько ещё ждём второго, -1 — никого нет
+  bool again = false;                // только что сыграли с консолью
+};
+void seats(Display& d, const Seats& s, uint32_t now);
+
 // Логотип при включении, phase 0..12.
 void logo(Display& d, int phase);
 

@@ -105,7 +105,8 @@ public:
       if (in.p2.pressed) rt[1] = max(0, (int)(in.p2.pressedAt - goAt));
       if (first) {
         int ms = rt[first - 1];
-        if (ms > 60 && (best == 0 || ms < best)) { best = ms; fresh = true; store.put("duel_ms", ms); }
+        bool person = !rival.plays(first - 1);               // рекорд реакции — только человеческий
+        if (person && ms > 60 && (best == 0 || ms < best)) { best = ms; fresh = true; store.put("duel_ms", ms); }
         c.fx.burst(first == 1 ? 1.0f : LED_COUNT - 2.0f, first == 1 ? COL_P1 : COL_P2, 12, 26.0f);
         finish(first, c);
       } else if (c.now - goAt > 4000) {
@@ -114,6 +115,22 @@ public:
     }
     render(c);
     oled(c);
+  }
+
+  // Консоль реагирует не быстрее человека и иногда срывается на обманку.
+  bool cpu(int p, Ctx& c) override {
+    CpuMind& me = mind[p];
+    if (me.busy(c.now)) return me.down;
+    if (ph != Ph::Wait && ph != Ph::Go) { me.planAt = 0; return false; }
+    if (ph == Ph::Go && me.seen != goAt) {
+      me.seen = goAt;
+      me.planAt = goAt + (uint32_t)max(140.0f, rival.scale(430, 200) + gauss(rival.scale(60, 22)));
+    } else if (ph == Ph::Wait && c.now < decoyUntil && me.seen != decoyUntil) {
+      me.seen = decoyUntil;
+      if (random(1000) < rival.scale(120, 10)) me.planAt = c.now + 230;
+    }
+    if (me.planAt && c.now >= me.planAt) { me.planAt = 0; me.press(c.now, 80, 300); }
+    return me.down;
   }
 
 private:

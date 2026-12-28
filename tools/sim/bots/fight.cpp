@@ -16,7 +16,8 @@ static void bot(BotIo& io) {
     for (auto& s : g.punch) {                                // увидел чужой удар
       if (!s.on || s.owner == p || s.start == seen[p]) continue;
       seen[p] = s.start;
-      blockAt[p] = random(100) < 35 + (int)(25 * io.skill) ? s.start + (uint32_t)std::max(120.0f, 215 + botGauss(35)) : 0;
+      float react = human.on() ? human.react - 25 : 215 + botGauss(35);         // у живого разброс добавит палец
+      blockAt[p] = random(100) < 35 + (int)(25 * io.skill) - human.clumsy() * 25 ? s.start + (uint32_t)std::max(120.0f, react) : 0;
     }
     if (blockAt[p] && io.ms >= blockAt[p]) {
       blockAt[p] = 0;
@@ -26,7 +27,7 @@ static void bot(BotIo& io) {
     if (busy || io.ms < nextHit[p] || blockAt[p]) continue;
     bool open = io.ms < g.man[1 - p].stun;
     if (g.man[p].power > ATTACK_COST) finger[p].press(io, *key[p], (uint32_t)random(50, 110), 40);
-    nextHit[p] = io.ms + (uint32_t)(open ? random(180, 280) : random(420, 1100));
+    nextHit[p] = io.ms + (uint32_t)((open ? random(180, 280) : random(420, 1100)) * (1 + human.clumsy() * 0.7f));
   }
 }
 static BotReg s_reg("fight", bot);

@@ -13,7 +13,8 @@ static void bot(BotIo& io) {
   for (int p = 0; p < 2; p++) {
     if (io.ms < flip[p]) continue;
     *b[p] = !*b[p];
-    int period = 66 + (int)(22 * sinf(io.ms * 0.0009f + mood[p]));      // ~7 нажатий в секунду
+    int period = 66 + (int)(22 * sinf(io.ms * 0.0009f + mood[p]));      // ~7 нажатий в секунду, новичок — 5
+    if (human.on()) period = (int)((58 + human.clumsy() * 40) * (1 + 0.2f * sinf(io.ms * 0.0009f + mood[p])));
     flip[p] = io.ms + (uint32_t)(period + random(-12, 13));
   }
 }

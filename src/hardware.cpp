@@ -464,6 +464,13 @@ void Display::flush() {
   if (now - _lastFlush < OLED_MIN_MS) return;
   if (_txLeft) return;          // предыдущий кадр ещё уходит — не рвать его, доотправим
   _lastFlush = now;
+  if (_banner && (now / 700) % 3) {
+    int w = textWidth(_banner, 1) + 8;
+    _oled.fillRect((OLED_WIDTH - w) / 2, 53, w, 11, SSD1306_WHITE);
+    _oled.setTextColor(SSD1306_BLACK);
+    textCentered(55, _banner, 1);
+    _oled.setTextColor(SSD1306_WHITE);
+  }
   memcpy(_tx, _oled.getBuffer(), FRAME_BYTES);
   _txPos = 0;
   _txLeft = FRAME_BYTES;

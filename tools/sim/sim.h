@@ -77,6 +77,7 @@ struct Human {
   float yawnEvery = 0;       // раз во сколько секунд отвлекается
   float yawn = 0;            // на сколько мс
   bool  on() const { return react > 0; }
+  float clumsy() const { return on() ? (react - 190) / 130 : 0; }      // 1 новичок, 0,5 средний, 0,15 умелый
 };
 extern Human human;
 

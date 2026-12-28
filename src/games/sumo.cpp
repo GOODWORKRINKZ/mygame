@@ -126,6 +126,24 @@ public:
     oled(c);
   }
 
+  // Консоль ждёт, пока стрелка пройдёт через соперника, а у края — через
+  // центр круга. Слабая целится неточно и подолгу раздумывает.
+  bool cpu(int p, Ctx& c) override {
+    CpuMind& me = mind[p];
+    if (me.busy(c.now) || c.now < startAt || w[p].outAt) return me.down;
+    const Wrestler& q = w[p];
+    const Wrestler& o = w[1 - p];
+    bool edge = q.x * q.x + q.y * q.y > ring * ring * 0.38f;
+    float aim = edge ? atan2f(-q.y, -q.x) : atan2f(o.y - q.y, o.x - q.x);
+    float past = remainderf(q.ang - aim - me.err, 6.2831853f);                  // стрелка только что прошла цель
+    float slack = edge ? rival.scale(0.2f, 0.8f) : 0;
+    if (past < -slack || past > slack + 0.3f) return false;
+    float d = sqrtf((o.x - q.x) * (o.x - q.x) + (o.y - q.y) * (o.y - q.y));
+    me.press(c.now, (uint32_t)(edge ? random(60, 160) : random(150, 300) + d * 14), (uint32_t)rival.scale(2100, 220));
+    me.err = gauss(rival.scale(0.80f, 0.10f));
+    return true;
+  }
+
 private:
   Match    m;
   Wrestler w[2];

@@ -67,6 +67,26 @@ struct RuleText {
 enum class Cat : uint8_t { Versus, Solo, Coop, System };
 
 // ============================================================
+//  Соперник-консоль
+// ============================================================
+//  Любой игре на двоих хватает одного человека: вторую кнопку жмёт
+//  консоль. Игра отвечает на один вопрос — держал бы ты сейчас кнопку
+//  (Game::cpu), а фронты нажатий и лестница уровней общие (Rival).
+struct CpuMind {                       // черновик соперника: палец и немного памяти
+  bool     down = false;
+  uint32_t upAt = 0, freeAt = 0;       // когда отпустит и когда готов нажать снова
+  uint32_t thinkAt = 0, seen = 0;      // следующее решение; последнее замеченное событие
+  uint32_t planAt = 0;                 // когда сделает задуманное (0 — ничего не задумал)
+  float    err = 0;                    // на сколько ошибётся в этот раз
+
+  void press(uint32_t now, uint32_t holdMs, uint32_t restMs) { down = true; upAt = now + holdMs; freeAt = upAt + restMs; }
+  bool busy(uint32_t now) { if (down && now >= upAt) down = false; return now < freeAt; }
+  bool think(uint32_t now, uint32_t everyMs) { if (now < thinkAt) return false; thinkAt = now + everyMs; return true; }
+};
+
+float gauss(float sigma);              // разброс, похожий на человеческий
+
+// ============================================================
 //  Базовый класс игры
 // ============================================================
 class Game {
@@ -106,11 +126,48 @@ public:
   virtual void reset() = 0;
   virtual void update(const Inputs& in, Ctx& c) = 0;
 
+  // Сыграть за игрока p (0 — зелёный, 1 — синий): держал бы он кнопку прямо
+  // сейчас? Есть у каждой игры на двоих, зовётся раз в кадр до update().
+  // Сила — rival.scale(слабый, сильный), память — mind[p].
+  virtual bool cpu(int p, Ctx& c) { (void)p; (void)c; return false; }
+  CpuMind mind[2];
+
   // Игра может попросить выйти в меню (например, после GAME OVER).
   virtual bool wantsExit() const { return false; }
   // Служебные экраны (настройки) паузы не имеют: MENU сразу выходит.
   virtual bool pausable() const { return true; }
 };
+
+// Кто сидит за вторую кнопку и насколько он силён. Победил консоль —
+// уровень выше, проиграл — ниже: соперник сам подстраивается под игрока.
+class Rival {
+public:
+  static const int LEVELS = 9;
+  int  level = 2;
+  bool demo = false;                                  // витрина: консоль играет сама с собой
+
+  void off() { _side = -1; demo = false; _doneAt = 0; }
+  void against(Game& g, int human);                   // сесть напротив игрока human (0 или 1)
+  void show(Game& g);                                 // витрина
+  bool on() const { return _side >= 0; }
+  bool plays(int p) const { return demo || p == _side; }
+  int  human() const { return 1 - _side; }
+  float scale(float weak, float strong) const { return weak + (strong - weak) * (level - 1) / (LEVELS - 1); }
+
+  void hands(Inputs& in, Game& g, Ctx& c);            // подменить кнопки, за которые играет консоль
+  void matchOver(int winner, uint32_t now);
+  bool matchDone(uint32_t now) const { return _doneAt && now - _doneAt > 4200; }
+  bool won() const { return _won; }                   // победил ли человек в последнем матче
+  static int levelOf(const char* gameId);             // до какого уровня дошли в этой игре
+
+private:
+  void sit(Game& g);
+  const char* _id = "";
+  int      _side = -1;
+  bool     _won = false, _was[2] = {false, false};
+  uint32_t _doneAt = 0, _since[2] = {0, 0}, _held[2] = {0, 0};
+};
+extern Rival rival;
 
 // ============================================================
 //  Матч "до N побед" — общая механика для игр на двоих

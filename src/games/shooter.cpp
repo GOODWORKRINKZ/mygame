@@ -114,6 +114,32 @@ public:
     oled(c);
   }
 
+  // Консоль постреливает, иногда копит заряд и отбивает снаряды у дула:
+  // me.err — на каком расстоянии она решится нажать.
+  bool cpu(int p, Ctx& c) override {
+    CpuMind& me = mind[p];
+    if (c.now < startAt || !m.playing()) return false;
+    float closest = 99, v = V_SMALL;
+    for (auto& s : shots)
+      if (s.on && s.owner != p && gap(p, s.pos) < closest) { closest = gap(p, s.pos); v = fabsf(s.vel) * pace; }
+    if (closest > 6) me.err = 1.6f + v * gauss(rival.scale(0.15f, 0.034f));
+    bool incoming = closest < me.err;
+    if (me.busy(c.now)) {
+      if (me.seen && incoming) { me.upAt = c.now; me.seen = 0; }               // копила заряд — отпустит в отбой
+      return me.down;
+    }
+    me.seen = 0;
+    if (incoming) {
+      me.press(c.now, 60, 60);
+      me.err = 1.6f + v * gauss(rival.scale(0.15f, 0.034f));
+    } else if (c.now >= me.thinkAt && closest > 6) {
+      me.seen = random(100) < 30;
+      me.press(c.now, me.seen ? CHARGE_MS + (uint32_t)random(20, 250) : (uint32_t)random(50, 100), 60);
+      me.thinkAt = c.now + (uint32_t)random((int)rival.scale(1700, 320), (int)rival.scale(3200, 850));
+    }
+    return me.down;
+  }
+
 private:
   struct Shot { float pos, vel; int8_t owner; uint8_t power; bool on; };
 

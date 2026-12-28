@@ -100,6 +100,60 @@ public:
     m.winRound(res, c.now, c);
   }
 
+  // Консоль умеет все двенадцать. me.err — насколько она сейчас не в форме:
+  // минус — торопится, плюс — опаздывает; у слабой размах втрое шире.
+  bool cpu(int p, Ctx& c) override {
+    CpuMind& me = mind[p];
+    if (me.seen != goAt) {                                   // новая микроигра
+      me = CpuMind();
+      me.seen = goAt;
+      me.err = random(-100, 101) / 100.0f * rival.scale(1.7f, 0.5f);
+    }
+    const float slip = me.err;
+    int el = (int)(c.now - goAt);
+    if (!m.playing()) return false;
+    if (cur == CHICKEN) return el > -500 && el < 3900 + (int)(slip * 1200);
+    if (!started || me.busy(c.now)) return me.down;
+    int since = 0;                                           // сколько горит то, на что надо среагировать
+    bool hit = false;
+    uint32_t rest = 120;
+    switch (cur) {
+      case MASH:  hit = true; rest = (uint32_t)(1000 / rival.scale(3.8f, 8.6f)) - 50 + (uint32_t)random(30); break;
+      case REACT: hit = c.now >= signalAt && (int)(c.now - signalAt) > rival.scale(400, 215) + slip * 50; break;
+      case COLOR:
+        since = (int)(760 / k) - (int)(nextAt - c.now);
+        hit = value == p && since > rival.scale(420, 240) + slip * 60;
+        break;
+      case STOP: {
+        float a = RING.ahead(p == 0 ? RING_GATE_P1 : RING_GATE_P2, pos[p]);
+        hit = !done[p] && el > 900 && (p == 0 ? RING.len - a : a) < 0.8f + slip * 0.8f;
+        break;
+      }
+      case TIMER: hit = !done[p] && el > target + (int)(slip * 420); break;
+      case COUNT: hit = phase && !done[p] && n[p] < target + (slip > 0.9f) - (slip < -0.9f); rest = 150 + (uint32_t)random(90); break;
+      case JUMP:
+        if (me.planAt != (uint32_t)step + 1) {               // каждый прыжок — новая ошибка, чем быстрее, тем больше
+          me.planAt = (uint32_t)step + 1;
+          me.err = random(-100, 101) / 100.0f * rival.scale(1.0f, 0.4f) * (1.0f + step * 0.12f);
+        }
+        hit = !done[p] && 8.0f - pos[0] < 1.4f + me.err && pos[0] < 8.4f;
+        break;
+      case SUM:
+        since = (int)(1150 / k) - (int)(nextAt - c.now);
+        hit = n[0] + n[1] == 5 && since > rival.scale(640, 340) + slip * 110;
+        break;
+      case TRUTH:
+        since = (int)(2100 / k) - (int)(nextAt - c.now);
+        hit = value && since > rival.scale(1350, 750) + slip * 250;
+        break;
+      case TEMPO: hit = step >= 4 && n[p] < 4 && (int)(c.now - signalAt) >= (4 + n[p]) * target + (int)(slip * 45); break;
+      case MAJOR: hit = value == p && el > max(500, 1200 + (int)(slip * 1400)); break;
+      default: break;
+    }
+    if (hit) me.press(c.now, 50, rest);
+    return me.down;
+  }
+
 private:
   Match    m;
   Micro    cur = MASH;

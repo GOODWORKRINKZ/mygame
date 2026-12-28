@@ -109,7 +109,55 @@ public:
     oled(c);
   }
 
+  // Консоль стреляет, когда башня проходит через соперника, а если его не
+  // видно — едет туда, где просторно и ближе к нему. Сильная ещё и уезжает
+  // из-под снаряда.
+  bool cpu(int p, Ctx& c) override {
+    CpuMind& me = mind[p];
+    if (me.busy(c.now) || c.now < startAt || tank[p].dead) return me.down;
+    const Tank& t = tank[p];
+    const Tank& o = tank[1 - p];
+    if (const Shell* s = threat(p)) {
+      if (me.seen != s->born) { me.seen = s->born; me.planAt = random(100) < rival.scale(-20, 95); }
+      float side = (cosf(t.ang) * s->vy - sinf(t.ang) * s->vx) / SHELL;         // насколько поперёк стоим
+      if (me.planAt && fabsf(side) > 0.5f) { me.press(c.now, 460, 60); return true; }
+    }
+    if (c.now >= t.reload && reaches(p, t.ang + me.err)) {
+      me.press(c.now, 70, (uint32_t)rival.scale(1700, 120));
+      me.err = gauss(rival.scale(0.42f, 0.03f));
+      return true;
+    }
+    float off = fabsf(remainderf(atan2f(o.y - t.y, o.x - t.x) - t.ang, 6.28319f));
+    if (random(1000) >= (off < 0.9f ? 150 : off < 1.8f ? 24 : 3)) return false;
+    float cs = cosf(t.ang), sn = sinf(t.ang), room = 0;
+    while (room < 40 && !blocked(t.x + cs * (room + 2), t.y + sn * (room + 2))) room += 2;
+    if (room < 12) return false;
+    me.press(c.now, TAP_MS + (uint32_t)(room / DRIVE * 1000 * random(50, 95) / 100), (uint32_t)rival.scale(500, 200));
+    return true;
+  }
+
 private:
+  const Shell* threat(int p) const {           // чужой снаряд, который попадёт, если стоять
+    for (auto& s : sh) {
+      if (!s.on || s.owner == p) continue;
+      float dx = tank[p].x - s.x, dy = tank[p].y - s.y;
+      float along = (dx * s.vx + dy * s.vy) / SHELL, off = (dx * s.vy - dy * s.vx) / SHELL;
+      if (along > 12 && along < 75 && fabsf(off) < 5.5f) return &s;
+    }
+    return nullptr;
+  }
+  bool reaches(int p, float ang) const {       // долетит ли снаряд до соперника; кирпич не помеха
+    const Tank& o = tank[1 - p];
+    float x = tank[p].x, y = tank[p].y, dx = cosf(ang) * 2, dy = sinf(ang) * 2;
+    for (int i = 0; i < 68; i++) {
+      x += dx;
+      y += dy;
+      if (at(x, y) == 1) return false;
+      if ((x - o.x) * (x - o.x) + (y - o.y) * (y - o.y) < 16.0f) return true;
+    }
+    return false;
+  }
+
   Match    m;
   Tank     tank[2];
   Shell    sh[MAX_SHELLS];

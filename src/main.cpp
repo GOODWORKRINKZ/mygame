@@ -18,9 +18,12 @@
 //    Menu    — карусель игр. Зелёная — дальше, синяя — назад, обе сразу —
 //              следующий раздел, MENU — играть, удержание MENU — правила.
 //    Help    — "как играть". Само показывается только перед первым запуском.
+//    Seats   — "кто играет?" перед игрой на двоих: каждый жмёт свою кнопку,
+//              за того, кто не нажал, играет консоль.
 //    Play    — идёт игра. MENU — пауза.
 //    Pause   — сцена замерла. Зелёная — дальше, синяя — заново, MENU — выход.
-//    Attract — витрина в простое; дальше гаснет экран, потом глубокий сон.
+//    Attract — витрина в простое: рекорды и игры, в которые консоль играет
+//              сама; дальше гаснет экран, потом глубокий сон.
 //
 //  Кадр фиксированный (FRAME_MS). Фронты кнопок ловит прерывание и
 //  складывает в очередь; каждый проход loop() разбирает её и
@@ -35,7 +38,7 @@ Fx          fx;
 Button      btnP1, btnP2, btnMenu;
 GameManager manager;
 
-enum class AppState : uint8_t { Menu, Help, Play, Pause, Attract };
+enum class AppState : uint8_t { Menu, Help, Seats, Play, Pause, Attract };
 static AppState state = AppState::Menu;
 
 static uint32_t lastFrame = 0;
@@ -44,6 +47,12 @@ static bool     menuLongUsed = false;
 static uint8_t  helpPage = 0;       // текущая страница экрана "как играть"
 static uint32_t resumeAt = 0;       // снятие с паузы: игра оживёт в этот момент
 static int      slideDx = 0;        // карточка меню въезжает сбоку
+
+// ---- «кто играет?» ----
+static const uint32_t SEATS_WAIT_MS = 4000;      // столько ждём второго
+static bool     seatReady[2] = {false, false};   // 0 зелёный, 1 синий
+static uint32_t seatAt = 0;                      // когда сел первый
+static bool     seatAgain = false;               // после матча с консолью: сразу реванш
 
 // ---- защёлки фронтов между кадрами ----
 struct Latch {
@@ -301,8 +310,19 @@ static void runButtonTest() {
 // ============================================================
 //  Переходы между состояниями
 // ============================================================
+static Game* demo = nullptr;        // игра, которую показывает витрина
+
+static void stopDemo() {
+  demo = nullptr;
+  rival.off();
+  dpy.setBanner(nullptr);
+  leds.setFullCanvas(true);
+  applySettings();                  // витрина играла молча
+}
+
 static void enterMenu() {
   gamePause(false);
+  stopDemo();
   state = AppState::Menu;
   fx.reset();
   out.silence();
@@ -332,6 +352,7 @@ static void enterPlay() {
   gamePause(false);
   fx.reset();
   swallowButtons();
+  if (rival.on()) rival.against(*g, rival.human());          // «заново» с паузы — счёт консоли с нуля
   leds.resetWall();
   leds.setFullCanvas(g->fullCanvas());
   out.silence();
@@ -342,6 +363,28 @@ static void enterPlay() {
   randomSeed(esp_random());
   manager.resetCurrent();
   LOG_I("APP", "start %s", g->id());
+}
+
+// human — кто уже сидит (реванш с консолью), -1 — никто.
+static void enterSeats(int human) {
+  state = AppState::Seats;
+  seatAgain = human >= 0;
+  for (int p = 0; p < 2; p++) seatReady[p] = p == human;
+  seatAt = millis();
+  fx.reset();
+  if (!seatAgain) {
+    out.silence();
+    out.setBank(nullptr);
+  }
+  leds.setFullCanvas(true);
+  if (!seatAgain) lastInput = millis();                      // брошенная консоль сама с собой не играет
+}
+
+// MENU на карточке: в игру на двоих — через «кто играет?».
+static void startGame() {
+  rival.off();
+  if (manager.now()->category() == Cat::Versus) enterSeats(-1);
+  else enterPlay();
 }
 
 static void enterPause() {
@@ -402,7 +445,7 @@ static void previewLeds(Ctx& c, Game* g) {
 
 static const char* catLabel(Cat k) {
   switch (k) {
-    case Cat::Versus: return "ДВОЕ";
+    case Cat::Versus: return "1-2";
     case Cat::Solo:   return "ОДИН";
     case Cat::Coop:   return "КООП";
     default:          return "ЕЩЕ";
@@ -441,7 +484,10 @@ static void updateMenu(const Inputs& in, Ctx& c) {
   previewLeds(c, g);
 
   char stat[48] = "";
-  if (g->category() == Cat::Versus) {
+  int cpuLevel = g->category() == Cat::Versus ? Rival::levelOf(g->id()) : 0;
+  if (cpuLevel && (c.now / 2000) & 1) {
+    snprintf(stat, sizeof stat, "КОНСОЛЬ УР%d", cpuLevel);
+  } else if (g->category() == Cat::Versus) {
     snprintf(stat, sizeof stat, "С %d : %d З", store.wins(2), store.wins(1));
   } else if (g->recordUnit()) {
     int b = store.best(g->id());
@@ -494,6 +540,55 @@ static void updateHelp(const Inputs& in, Ctx& c) {
 }
 
 // ============================================================
+//  «Кто играет?»
+// ============================================================
+static void updateSeats(const Inputs& in, Ctx& c) {
+  Game* g = manager.now();
+  const BtnState* b[2] = { &in.p1, &in.p2 };
+  uint32_t now = millis();
+  for (int p = 0; p < 2; p++) {
+    if (!b[p]->pressed) continue;
+    if (seatReady[p]) seatAt = now - SEATS_WAIT_MS;          // нажал ещё раз — второго не ждём
+    else {
+      if (!seatReady[1 - p]) seatAt = now;
+      seatReady[p] = true;
+      out.sfx(Sfx::Select);
+      out.buzz(30);
+    }
+  }
+  bool one = seatReady[0] != seatReady[1];
+  int human = seatReady[0] ? 0 : 1;
+  if (seatReady[0] && seatReady[1]) { rival.off(); enterPlay(); return; }
+  if (one && now - seatAt >= SEATS_WAIT_MS) { rival.against(*g, human); enterPlay(); return; }
+
+  // лента: рукав севшего горит, пустой дышит, а потом его занимает консоль
+  LedStrip& L = c.leds;
+  L.clear();
+  float wait = one ? (float)(now - seatAt) / SEATS_WAIT_MS : 0;
+  for (int p = 0; p < 2; p++) {
+    const Path& arm = p == 0 ? ARM_P1 : ARM_P2;
+    Color col = p == 0 ? COL_P1 : COL_P2;
+    for (int i = 0; i < arm.len; i++) {
+      Color cc = colScale(col, seatReady[p] ? 200 : (uint8_t)(6 + sin8((uint8_t)(c.now / 6 - i * 20)) / 6));
+      if (one && !seatReady[p] && i < wait * arm.len) cc = rgb(150, 150, 170);
+      L.set(arm, i, cc);
+    }
+  }
+  L.addAA(RING, (float)(c.now % 1800) / 1800.0f * RING.len, colScale(g->theme(), 160));
+  L.fill(CORE, colScale(g->theme(), (uint8_t)(20 + sin8((uint8_t)(c.now / 8)) / 5)));
+
+  Ui::Seats s;
+  s.title = seatAgain ? (rival.won() ? "ПОБЕДА!" : "ЕЩЕ РАЗ?") : g->name();
+  s.ready[0] = seatReady[0];
+  s.ready[1] = seatReady[1];
+  int saved = Rival::levelOf(g->id());
+  s.cpuLevel = saved ? saved : 2;
+  s.wait = one ? min(100, (int)(wait * 100)) : -1;
+  s.again = seatAgain;
+  Ui::seats(c.dpy, s, c.now);
+}
+
+// ============================================================
 //  Витрина, гашение, сон
 // ============================================================
 static void goToSleep() {
@@ -515,6 +610,31 @@ static void updateAttract(Ctx& c) {
   uint32_t idle = millis() - lastInput;
   LedStrip& L = c.leds;
   if (IDLE_SLEEP_MS && idle > IDLE_SLEEP_MS) { goToSleep(); return; }
+
+  // 12 секунд заставок, потом полминуты консоль играет сама с собой
+  static const uint32_t LOGO_MS = 12000, SHOW_MS = 30000;
+  uint32_t turn = (idle - IDLE_ATTRACT_MS) % (LOGO_MS + SHOW_MS);
+  if (idle <= IDLE_DIM_MS && turn >= LOGO_MS) {
+    if (!demo) {
+      static Game* shown = nullptr;                          // два раза подряд одну не показываем
+      do demo = manager.at((int)random(manager.count())); while (demo->category() != Cat::Versus || demo == shown);
+      shown = demo;
+      rival.show(*demo);
+      fx.reset();
+      out.silence();
+      out.setVolume(0);
+      out.setVibro(false);
+      leds.resetWall();
+      leds.setFullCanvas(demo->fullCanvas());
+      dpy.setBanner("НАЖМИ КНОПКУ");
+      demo->reset();
+    }
+    Inputs in;
+    rival.hands(in, *demo, c);
+    demo->update(in, c);
+    return;
+  }
+  if (demo) stopDemo();
 
   if (idle > IDLE_DIM_MS) {
     // экран погас, по кольцу раз в пару секунд проходит искра
@@ -588,8 +708,8 @@ static void updateAttract(Ctx& c) {
       c.dpy.text(48, 36, s, 2);
     } else {
       Cat k = gm->category();
-      c.dpy.text(48, 26, k == Cat::Versus ? "ИГРА ДЛЯ" : k == Cat::Coop ? "ВМЕСТЕ" : "РЕКОРДА", 1);
-      c.dpy.text(48, 36, k == Cat::Versus ? "ДВОИХ" : k == Cat::Coop ? "ВЕСЕЛЕЕ" : "ЕЩЕ НЕТ", 1);
+      c.dpy.text(48, 26, k == Cat::Versus ? "ДРУГ ИЛИ" : k == Cat::Coop ? "ВМЕСТЕ" : "РЕКОРДА", 1);
+      c.dpy.text(48, 36, k == Cat::Versus ? "КОНСОЛЬ" : k == Cat::Coop ? "ВЕСЕЛЕЕ" : "ЕЩЕ НЕТ", 1);
     }
     c.dpy.textCentered(56, "НАЖМИ КНОПКУ", 1);
   }
@@ -639,7 +759,7 @@ void loop() {
     case AppState::Menu:
       if (menuShort) {
         out.sfx(Sfx::Select);
-        if (store.seen(manager.now()->id()) || manager.now()->rules().count == 0) enterPlay();
+        if (store.seen(manager.now()->id()) || manager.now()->rules().count == 0) startGame();
         else enterHelp();
         break;
       }
@@ -649,9 +769,15 @@ void loop() {
       break;
 
     case AppState::Help:
-      if (menuShort) { out.sfx(Sfx::Select); enterPlay(); break; }
+      if (menuShort) { out.sfx(Sfx::Select); startGame(); break; }
       if (menuLong)  { out.sfx(Sfx::Back); enterMenu(); break; }
       updateHelp(in, c);
+      break;
+
+    case AppState::Seats:
+      if (menuShort || menuLong) { out.sfx(Sfx::Back); enterMenu(); break; }
+      if (real - lastInput > IDLE_ATTRACT_MS) { enterMenu(); lastInput = real - IDLE_ATTRACT_MS; break; }
+      updateSeats(in, c);
       break;
 
     case AppState::Play: {
@@ -661,8 +787,10 @@ void loop() {
         else { out.sfx(Sfx::Back); enterMenu(); }
         break;
       }
+      if (rival.on()) rival.hands(in, *g, c);
       g->update(in, c);
-      if (g->wantsExit()) enterMenu();
+      if (g->wantsExit() || real - lastInput > IDLE_PLAY_MS) enterMenu();
+      else if (rival.matchDone(c.now)) enterSeats(rival.human());      // матч с консолью кончился — реванш?
       break;
     }
 
@@ -674,6 +802,7 @@ void loop() {
       if (in.p1.pressed) { out.sfx(Sfx::Select); resumeAt = real + 450; break; }
       if (in.p2.pressed) { out.sfx(Sfx::Select); enterPlay(); break; }
       if (menuShort)     { out.sfx(Sfx::Back); enterMenu(); break; }
+      if (real - lastInput > IDLE_PAUSE_MS) { enterMenu(); break; }
       Ui::pause(dpy, manager.now()->name());
       break;
 

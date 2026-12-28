@@ -227,6 +227,39 @@ void pause(Display& d, const char* name) {
   d.flush();
 }
 
+void seats(Display& d, const Seats& s, uint32_t now) {
+  if (!d.ready()) return;
+  Adafruit_SSD1306& g = d.gfx();
+  d.clear();
+  d.textCentered(1, s.title, 2);
+  bool one = s.ready[0] != s.ready[1];
+  for (int p = 0; p < 2; p++) {
+    int x = p == 1 ? 1 : 66, w = 61;
+    bool cpu = one && !s.ready[p];
+    if (s.ready[p]) g.fillRoundRect(x, 18, w, 28, 4, SSD1306_WHITE);
+    else            g.drawRoundRect(x, 18, w, 28, 4, SSD1306_WHITE);
+    g.setTextColor(s.ready[p] ? SSD1306_BLACK : SSD1306_WHITE);
+    d.textCenteredIn(x, x + w - 1, 22, p == 1 ? "СИНИЙ" : "ЗЕЛЕНЫЙ", 1);
+    char text[24];
+    if (s.ready[p])                snprintf(text, sizeof text, "ГОТОВ");
+    else if (cpu && s.again)       snprintf(text, sizeof text, "УРОВЕНЬ %d", s.cpuLevel);
+    else if ((now / 350) % 3 == 0) text[0] = 0;
+    else                           snprintf(text, sizeof text, "ЖМИ!");
+    d.textCenteredIn(x, x + w - 1, 33, text, 1);
+    g.setTextColor(SSD1306_WHITE);
+  }
+  if (!one) {
+    d.textCentered(48, "ОДИН? ЖМИ СВОЮ:", 1);
+    d.textCentered(57, "СЫГРАЕТ КОНСОЛЬ", 1);
+  } else {
+    char text[48];
+    snprintf(text, sizeof text, "КОНСОЛЬ, УРОВЕНЬ %d", s.cpuLevel);
+    d.textCentered(48, text, 1);
+    bar(d, 14, 58, 100, 5, 100 - s.wait);
+  }
+  d.flush();
+}
+
 void logo(Display& d, int phase) {
   d.clear();
   // буквы въезжают с двух сторон и встречаются в центре

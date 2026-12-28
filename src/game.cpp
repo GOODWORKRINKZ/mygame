@@ -20,6 +20,75 @@ void gamePause(bool on) {
 }
 
 // ============================================================
+//  Соперник-консоль
+// ============================================================
+Rival rival;
+
+float gauss(float sigma) {
+  float sum = 0;
+  for (int i = 0; i < 6; i++) sum += random(-1000, 1001) / 1000.0f;
+  return sum / 1.414f * sigma;
+}
+
+static void cpuKey(const char* id, char* out, size_t n) { snprintf(out, n, "c_%s", id); }
+
+int Rival::levelOf(const char* gameId) {
+  char k[16];
+  cpuKey(gameId, k, sizeof k);
+  return store.get(k, 0);
+}
+
+void Rival::sit(Game& g) {
+  for (auto& m : g.mind) m = CpuMind();
+  for (int p = 0; p < 2; p++) { _was[p] = false; _since[p] = _held[p] = 0; }
+  _doneAt = 0;
+}
+
+void Rival::against(Game& g, int human) {
+  _id = g.id();
+  _side = 1 - human;
+  demo = false;
+  int saved = levelOf(_id);
+  level = saved ? constrain(saved, 1, LEVELS) : 2;
+  sit(g);
+}
+
+void Rival::show(Game& g) {
+  _side = -1;
+  demo = true;
+  level = 6;
+  sit(g);
+}
+
+void Rival::hands(Inputs& in, Game& g, Ctx& c) {
+  for (int p = 0; p < 2; p++) {
+    if (!plays(p)) continue;
+    BtnState& b = p == 0 ? in.p1 : in.p2;
+    b = BtnState();
+    b.held = g.cpu(p, c);
+    b.pressed = b.held && !_was[p];
+    b.released = !b.held && _was[p];
+    if (b.pressed) _since[p] = c.now;
+    if (b.released) _held[p] = c.now - _since[p];
+    b.pressedAt = _since[p];
+    b.heldMs = b.held ? c.now - _since[p] : 0;
+    b.lastHeldMs = _held[p];
+    _was[p] = b.held;
+  }
+}
+
+void Rival::matchOver(int winner, uint32_t now) {
+  if (_side < 0) return;
+  _won = winner - 1 != _side;
+  level = constrain(level + (_won ? 1 : -1), 1, LEVELS);
+  _doneAt = now;
+  char k[16];
+  cpuKey(_id, k, sizeof k);
+  store.put(k, level);
+  LOG_I("CPU", "%s: human %s, level %d", _id, _won ? "won" : "lost", level);
+}
+
+// ============================================================
 //  Match
 // ============================================================
 
@@ -40,7 +109,8 @@ void Match::winRound(int p, uint32_t now, Ctx& c) {
   if (score[p - 1] >= target) {
     phase = MatchPhase::MatchOver;
     until = now + 4500;
-    store.addWin(p);
+    if (rival.on()) rival.matchOver(p, now);                 // вечный счёт — только между людьми
+    else if (!rival.demo) store.addWin(p);
     c.out.sfx(Sfx::Fanfare);
     c.fx.flash(col, 400);
   } else {

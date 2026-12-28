@@ -4,8 +4,11 @@
 //   sim list
 //   sim run <id> [--sec N] [--skip N] [--bot smart|random|mash|none]
 //                [--seed N] [--skill 0..1] [--human novice|average|good]
-//                [--rec файл] [--keys файл] [--log]
+//                [--cpu 0..9] [--rec файл] [--keys файл] [--log]
 //   sim menu     [--sec N] [--rec файл]
+//
+// --cpu N — играет один зелёный, за синего консоль уровня N (0 — уровень
+// меняется сам, как на настоящей консоли). После матчей печатает, кто взял.
 //
 // Формат записи: заголовок "ARC1", дальше кадры по 1132 байта:
 //   u32 время мс | 32x3 лента (после гаммы и ограничителя) | 1024 OLED |
@@ -51,6 +54,10 @@ int      s_tick = 0;
 BotFn    s_bot = nullptr;
 BotIo    s_io;
 bool     s_menuKey = false;
+int      s_cpu = -1;                        // уровень соперника-консоли, -1 — играют двое
+bool     s_matchSeen = false;
+struct Bout { bool won; int level; float at; };
+std::vector<Bout> s_bouts;
 
 const Human HUMANS[] = {
   { "novice",  320, 55,  9, 450 },
@@ -123,10 +130,23 @@ void record() {
   fwrite(f, 1, sizeof f, s_rec);
 }
 
+// Матч с консолью кончился: записать и, если уровень задан, вернуть его.
+void watchCpu() {
+  bool done = rival.on() && rival.matchDone(gameMillis());
+  if (done && !s_matchSeen) {
+    s_bouts.push_back({ rival.won(), rival.level, millis() / 1000.0f });
+    char key[16];
+    snprintf(key, sizeof key, "c_%s", manager.now()->id());
+    if (s_cpu > 0) store.put(key, s_cpu);
+  }
+  s_matchSeen = done;
+}
+
 void tick() {
   hw.nextTick += TICK_US;
   s_tick++;
   s_io.ms = gameMillis();
+  if (s_cpu >= 0) watchCpu();
   while (s_keyAt < s_keys.size() && s_keys[s_keyAt].ms <= millis()) {
     const Key& k = s_keys[s_keyAt++];
     if (k.who == 'g') s_io.p1 = k.down;
@@ -139,12 +159,14 @@ void tick() {
       s_yawnAt = s_io.ms + (uint32_t)(human.yawnEvery * random(400, 1600));
     }
     if (s_io.ms >= s_yawnEnd) s_bot(s_io);
+    if (s_cpu >= 0) s_io.p2 = false;
     s_finger[0].think(s_io.p1, s_io.ms);
     s_finger[1].think(s_io.p2, s_io.ms);
     hw.setPin(PIN_BTN_P1, s_finger[0].act(s_io.ms));
     hw.setPin(PIN_BTN_P2, s_finger[1].act(s_io.ms));
   } else {
     if (s_bot) s_bot(s_io);
+    if (s_bot && s_cpu >= 0) s_io.p2 = false;
     hw.setPin(PIN_BTN_P1, s_io.p1);
     hw.setPin(PIN_BTN_P2, s_io.p2);
   }
@@ -164,6 +186,17 @@ void tapMenu(uint32_t holdMs = 60) {
   spin(holdMs);
   s_menuKey = false;
   spin(80);
+}
+
+// «Кто играет?»: вдвоём жмут обе кнопки, один — свою дважды.
+void takeSeats(bool alone) {
+  for (int k = 0; k < (alone ? 2 : 1); k++) {
+    s_io.p1 = true;
+    s_io.p2 = !alone;
+    spin(70);
+    s_io.p1 = s_io.p2 = false;
+    spin(70);
+  }
 }
 
 const char* arg(int argc, char** argv, const char* name, const char* def) {
@@ -190,6 +223,7 @@ int main(int argc, char** argv) {
   hw.logSerial = flag(argc, argv, "--log");
   simSeed((uint64_t)atoll(arg(argc, argv, "--seed", "1")));
   s_io.skill = (float)atof(arg(argc, argv, "--skill", "1"));
+  s_cpu = atoi(arg(argc, argv, "--cpu", "-1"));
   const char* who = arg(argc, argv, "--human", "");
   for (auto& h : HUMANS) if (!strcmp(h.name, who)) human = h;
   const char* recPath = arg(argc, argv, "--rec", nullptr);
@@ -224,8 +258,10 @@ int main(int argc, char** argv) {
     BotFn smart = nullptr;
     for (BotReg* r = BotReg::first; r; r = r->next) if (!strcmp(r->id, argv[2])) smart = r->fn;
     spin(200);
+    if (s_cpu > 0) store.put((std::string("c_") + g->id()).c_str(), s_cpu);
     tapMenu();                                  // меню -> правила
     tapMenu();                                  // правила -> игра
+    if (g->category() == Cat::Versus) takeSeats(s_cpu >= 0);
     if (bot == "random") s_bot = botRandom;
     else if (bot == "mash") s_bot = botMash;
     else if (bot == "none") s_bot = botNone;
@@ -251,6 +287,7 @@ int main(int argc, char** argv) {
            store.best(g->id()), store.wins(1), store.wins(2), hw.maxMa, hw.i2cBytes / 1024.0 / (hw.us / 1e6), hw.errors,
            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     for (auto& r : s_runs) printf("забег\t%d очков\t%.0f с\n", r.first, r.second);
+    for (auto& b : s_bouts) printf("матч\t%s\tуровень стал %d\t%.0f с\n", b.won ? "взял" : "отдал", b.level, b.at);
   }
   if (s_rec) fclose(s_rec);
   return hw.errors ? 1 : 0;

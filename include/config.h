@@ -83,6 +83,8 @@ static const uint8_t VOLUME_SCALE[3] = { 0, 60, 255 };
 
 // ---------------- Простой ----------------
 #define IDLE_ATTRACT_MS   20000UL   // меню -> витрина
+#define IDLE_PLAY_MS     120000UL   // в игре никто не жмёт -> меню, а оттуда витрина и сон
+#define IDLE_PAUSE_MS    600000UL   // забытая пауза -> меню
 #define IDLE_DIM_MS      180000UL   // витрина -> экран гаснет, лента еле тлеет
 #define IDLE_SLEEP_MS    900000UL   // -> глубокий сон, будит любая кнопка; 0 = не спать
 
