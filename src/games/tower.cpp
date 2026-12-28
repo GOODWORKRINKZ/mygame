@@ -16,7 +16,7 @@ namespace {
 
 const float FULL = 26.0f;                 // сторона целой плиты
 const float REACH = 36.0f;                // размах качания
-const float PERFECT = 1.5f;               // допуск "идеально"
+const float PERFECT = 1.8f;               // допуск "идеально"
 const int   FLOOR_H = 6;
 const int   KEEP = 7;                     // сколько верхних этажей рисуем
 
@@ -94,7 +94,7 @@ private:
   int      floors = 0, combo = 0;
   uint32_t perfectAt = 0, endAt = 0;
 
-  float speed() const { float s = 30.0f + floors * 0.75f; return s > 74 ? 74 : s; }
+  float speed() const { float s = 26.0f + floors * 0.55f; return s > 68 ? 68 : s; }
 
   void launch() {
     alongU = floors % 2 == 0;

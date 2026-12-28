@@ -3,7 +3,8 @@
 //
 //   sim list
 //   sim run <id> [--sec N] [--skip N] [--bot smart|random|mash|none]
-//                [--seed N] [--skill 0..1] [--rec файл] [--keys файл] [--log]
+//                [--seed N] [--skill 0..1] [--human novice|average|good]
+//                [--rec файл] [--keys файл] [--log]
 //   sim menu     [--sec N] [--rec файл]
 //
 // Формат записи: заголовок "ARC1", дальше кадры по 1132 байта:
@@ -22,6 +23,7 @@ void loop();
 extern GameManager manager;
 extern LedStrip leds;
 
+Human human;
 BotReg* BotReg::first = nullptr;
 BotReg::BotReg(const char* gameId, BotFn f) : id(gameId), fn(f), next(first) { first = this; }
 
@@ -49,6 +51,40 @@ int      s_tick = 0;
 BotFn    s_bot = nullptr;
 BotIo    s_io;
 bool     s_menuKey = false;
+
+const Human HUMANS[] = {
+  { "novice",  320, 55,  9, 450 },
+  { "average", 260, 40, 18, 350 },
+  { "good",    210, 25, 45, 250 },
+};
+
+// Палец живого игрока: каждое движение чуть позже задуманного и вразнобой.
+struct Finger {
+  struct Move { uint32_t at; bool down; } q[8];
+  int n = 0;
+  uint32_t last = 0;
+  bool want = false, down = false;
+  void think(bool to, uint32_t now) {
+    if (to == want) return;
+    want = to;
+    if (n == 8) return;
+    float late = 25 + botGauss(human.slip);
+    uint32_t at = now + (uint32_t)(late > 0 ? late : 0);
+    if (at < last + 20) at = last + 20;
+    q[n++] = { at, to };
+    last = at;
+  }
+  bool act(uint32_t now) {
+    while (n && q[0].at <= now) {
+      down = q[0].down;
+      for (int i = 1; i < n; i++) q[i - 1] = q[i];
+      n--;
+    }
+    return down;
+  }
+};
+Finger   s_finger[2];
+uint32_t s_yawnAt = 0, s_yawnEnd = 0;
 
 struct Key { uint32_t ms; char who; bool down; };
 std::vector<Key> s_keys;                    // нажатия по расписанию
@@ -97,9 +133,21 @@ void tick() {
     if (k.who == 'b') s_io.p2 = k.down;
     if (k.who == 'm') s_menuKey = k.down;
   }
-  if (s_bot) s_bot(s_io);
-  hw.setPin(PIN_BTN_P1, s_io.p1);
-  hw.setPin(PIN_BTN_P2, s_io.p2);
+  if (human.on() && s_bot) {
+    if (s_io.ms >= s_yawnAt) {                  // зевнул: пальцы остались как были
+      if (s_yawnAt) s_yawnEnd = s_io.ms + (uint32_t)human.yawn;
+      s_yawnAt = s_io.ms + (uint32_t)(human.yawnEvery * random(400, 1600));
+    }
+    if (s_io.ms >= s_yawnEnd) s_bot(s_io);
+    s_finger[0].think(s_io.p1, s_io.ms);
+    s_finger[1].think(s_io.p2, s_io.ms);
+    hw.setPin(PIN_BTN_P1, s_finger[0].act(s_io.ms));
+    hw.setPin(PIN_BTN_P2, s_finger[1].act(s_io.ms));
+  } else {
+    if (s_bot) s_bot(s_io);
+    hw.setPin(PIN_BTN_P1, s_io.p1);
+    hw.setPin(PIN_BTN_P2, s_io.p2);
+  }
   hw.setPin(PIN_BTN_MENU, s_menuKey);
   if (s_recording && s_rec && s_tick % REC_EVERY == 0) record();
 }
@@ -142,6 +190,8 @@ int main(int argc, char** argv) {
   hw.logSerial = flag(argc, argv, "--log");
   simSeed((uint64_t)atoll(arg(argc, argv, "--seed", "1")));
   s_io.skill = (float)atof(arg(argc, argv, "--skill", "1"));
+  const char* who = arg(argc, argv, "--human", "");
+  for (auto& h : HUMANS) if (!strcmp(h.name, who)) human = h;
   const char* recPath = arg(argc, argv, "--rec", nullptr);
   if (recPath) {
     s_rec = fopen(recPath, "wb");

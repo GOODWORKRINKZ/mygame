@@ -1,4 +1,5 @@
 #pragma once
+#include <cstring>
 #include "sim_hw.h"
 
 // ============================================================
@@ -61,6 +62,52 @@ struct BotChord {
     if (io.ms >= freeAt) active = false;
     return true;
   }
+};
+
+// ============================================================
+//  «Живой» игрок: sim run <игра> --human novice|average|good
+// ============================================================
+//  Обычный бот видит игру насквозь и не промахивается: по нему ясно, что
+//  игра проходима. Живой видит экран с задержкой, дрожит пальцем и иногда
+//  зевает: по нему ясно, что в неё можно играть.
+struct Human {
+  const char* name = "";
+  float react = 0;           // мс от картинки до решения
+  float slip = 0;            // разброс нажатия, мс
+  float yawnEvery = 0;       // раз во сколько секунд отвлекается
+  float yawn = 0;            // на сколько мс
+  bool  on() const { return react > 0; }
+};
+extern Human human;
+
+// Глаза: игра такой, какой игрок видел её human.react мс назад. Снимок —
+// копия объекта целиком: в играх нет указателей на свою память.
+template <class G> class Eyes {
+public:
+  G& look(G& live, uint32_t now) {
+    if (!human.on()) return live;
+    if (_n == 0 || now < _at[_last]) _n = 0;                 // новая игра или часы пошли заново
+    if (_n == 0 || now - _at[_last] >= STEP) {
+      _last = _n ? (_last + 1) % N : 0;
+      _n = _n < N ? _n + 1 : N;
+      _at[_last] = now;
+      memcpy(_buf[_last], (const void*)&live, sizeof(G));
+    }
+    int i = _last;
+    for (int k = 1; k < _n; k++) {
+      int j = (_last - k + N) % N;
+      if (now - _at[i] >= (uint32_t)human.react) break;
+      i = j;
+    }
+    return *reinterpret_cast<G*>(_buf[i]);
+  }
+
+private:
+  static const int N = 64;
+  static const uint32_t STEP = 10;
+  alignas(16) uint8_t _buf[N][sizeof(G)];
+  uint32_t _at[N] = {};
+  int _n = 0, _last = 0;
 };
 
 // Нормальный разброс человеческой реакции.

@@ -6,12 +6,18 @@
 #include "../../../src/games/dino.cpp"
 #undef private
 
+static Eyes<DinoGame> eyes;
 static void bot(BotIo& io) {
-  DinoGame& g = s_game;
+  if (botRestart(io, s_game.run)) return;
+  DinoGame& g = eyes.look(s_game, io.ms);
+  if (human.on()) {                                          // движение ряда глаз достраивает сам
+    for (auto& o : g.obs) o.y += g.speed * human.react / 1000.0f * (o.on ? 1 : 0);
+    g.lane = s_game.lane;
+    g.jumpAt = s_game.jumpAt;
+  }
   static BotTap left, right;
   static BotChord both;
   static uint32_t thinkAt = 0;
-  if (botRestart(io, g.run)) return;
   if (both.busy(io)) return;
   bool busyL = left.busy(io, io.p2), busyR = right.busy(io, io.p1);
   if (busyL || busyR || io.ms < thinkAt) return;

@@ -3,13 +3,13 @@
 #include <math.h>
 
 // ============================================================
-//  ЦВЕТА — три в ряд прямо на матрице (1 игрок)
+//  ЦВЕТА — собери три рядом прямо на матрице (1 игрок)
 // ============================================================
 //  Сверху падает цветной блок. СИНЯЯ двигает его влево, ЗЕЛЁНАЯ —
-//  вправо, обе сразу роняют. Три одного цвета подряд, по горизонтали
-//  или столбиком, исчезают; верхние проседают, и если сложилась новая
-//  линия — это цепочка с множителем. Белый блок — джокер: подходит к
-//  любому цвету.
+//  вправо, обе сразу роняют. Три одного цвета, которые касаются боками,
+//  хоть линией, хоть уголком, исчезают; верхние проседают, и если снова
+//  сошлись трое — это цепочка с множителем. Белый блок — джокер:
+//  подходит к любому цвету.
 //
 //  Экран показывает то же поле значками, чтобы играть мог и тот, кто
 //  плохо различает цвета.
@@ -50,7 +50,7 @@ public:
   const char* name() const override { return "ЦВЕТА"; }
   const char* id() const override { return "colors"; }
   const uint16_t* icon() const override { return ICON_COLORS; }
-  const char* hint() const override { return "СОБЕРИ ТРИ ОДНОГО ЦВЕТА В РЯД"; }
+  const char* hint() const override { return "СОБЕРИ ТРИ ОДНОГО ЦВЕТА РЯДОМ"; }
   uint8_t players() const override { return 1; }
   Color theme() const override { return rgb(255, 0, 200); }
   bool  fullCanvas() const override { return true; }
@@ -61,7 +61,7 @@ public:
       "СИНЯЯ = ВЛЕВО",
       "ЗЕЛЕНАЯ = ВПРАВО",
       "ОБЕ = УРОНИТЬ",
-      "ТРИ В РЯД ИСЧЕЗАЮТ",
+      "ТРИ РЯДОМ ИСЧЕЗАЮТ",
       "ЦЕПОЧКА = МНОЖИТЕЛЬ",
       "БЕЛЫЙ = ЛЮБОЙ ЦВЕТ",
       "СИНИЙ РУКАВ =",
@@ -118,7 +118,7 @@ private:
   uint16_t marks = 0;
   uint32_t clearUntil = 0, popAt = 0, shiftAt = 0;
 
-  float speed() const { return min(3.4f, 1.5f + blocks * 0.018f); }
+  float speed() const { return min(3.2f, 1.25f + blocks * 0.012f); }
 
   int restRow(int col) const {
     for (int r = N - 1; r >= 0; r--) if (!grid[r][col]) return r;
@@ -150,24 +150,35 @@ private:
     c.out.sfx(Sfx::Click);
   }
 
-  // Линии из трёх и больше; джокер подходит к любому цвету.
+  // Три и больше одного цвета, которые касаются боками; джокер подходит к
+  // любому. С одними прямыми линиями на поле 4x4 партия кончалась за
+  // полминуты у всех: решало везение, а не голова.
   int findMatches() {
     marks = 0;
-    const int dx[2] = { 1, 0 }, dy[2] = { 0, 1 };
-    for (int d = 0; d < 2; d++)
-      for (int r = 0; r < N; r++)
-        for (int x = 0; x < N; x++) {
-          int color = 0, len = 0;
-          uint16_t line = 0;
-          for (int i = 0; r + dy[d] * i < N && x + dx[d] * i < N; i++) {
-            int k = grid[r + dy[d] * i][x + dx[d] * i];
-            if (!k || (k != JOKER && color && k != color)) break;
-            if (k != JOKER) color = k;
-            line |= (uint16_t)(1u << ((r + dy[d] * i) * N + x + dx[d] * i));
-            len++;
+    for (int color = 1; color < JOKER; color++) {
+      uint16_t seen = 0;
+      for (int from = 0; from < N * N; from++) {
+        if (grid[from / N][from % N] != color || (seen >> from & 1)) continue;
+        uint8_t stack[N * N];
+        int sp = 0, size = 0;
+        uint16_t group = (uint16_t)(1u << from);
+        stack[sp++] = (uint8_t)from;
+        while (sp) {
+          int at = stack[--sp], r = at / N, x = at % N;
+          size++;
+          const int dr[4] = { 0, 0, 1, -1 }, dx[4] = { 1, -1, 0, 0 };
+          for (int d = 0; d < 4; d++) {
+            int nr = r + dr[d], nx = x + dx[d], to = nr * N + nx;
+            if (nr < 0 || nx < 0 || nr >= N || nx >= N || (group >> to & 1)) continue;
+            if (grid[nr][nx] != color && grid[nr][nx] != JOKER) continue;
+            group |= (uint16_t)(1u << to);
+            stack[sp++] = (uint8_t)to;
           }
-          if (len >= 3) marks |= line;
         }
+        seen |= group;
+        if (size >= 3) marks |= group;
+      }
+    }
     int n = 0;
     for (int i = 0; i < N * N; i++) if (marks >> i & 1) n++;
     return n;

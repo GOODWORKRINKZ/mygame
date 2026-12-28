@@ -17,6 +17,7 @@ static void bot(BotIo& io) {
     was = g.off;
     float u = random(-100, 101) / 100.0f + random(-100, 101) / 100.0f + random(-100, 101) / 100.0f;
     err = u * (0.4f + (1.0f - io.skill) * 5.0f);
+    if (human.on()) err = -g.dir * g.speed() * 0.025f;       // рука бьёт с упреждением; дрожь добавит палец
   }
   if ((was < err && g.off >= err) || (was > err && g.off <= err)) { if (g.floors % 2) io.p1 = true; else io.p2 = true; }
   was = g.off;

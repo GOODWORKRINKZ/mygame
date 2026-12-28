@@ -19,7 +19,8 @@ namespace {
 const int   N = MATRIX_SIZE;
 const int   LIVES = 3, MAX_OBS = 12;
 const float FLOOR_Y = N - 1;
-const float SPEED0 = 2.1f, SPEED_UP = 0.045f, SPEED_MAX = 4.6f;      // рядов в секунду
+const float SPEED0 = 1.8f, SPEED_UP = 0.027f, SPEED_MAX = 4.3f;      // рядов в секунду
+const int   HEAL_AT = 40;                                            // столько очков — и жизнь вернулась
 const float GAP_MIN = 1.5f;
 const uint32_t JUMP_MS = 620, CHORD_MS = 110;
 
@@ -56,7 +57,7 @@ public:
       "БРЕВНО - ПРЫГАЙ!",
       "ЯЙЦО = +3 ОЧКА",
       "МАТРИЦА = ВИД СВЕРХУ",
-      "3 ЖИЗНИ",
+      "40 ОЧКОВ = ЖИЗНЬ",
     };
     return { L, (uint8_t)(sizeof(L) / sizeof(L[0])) };
   }
@@ -70,6 +71,7 @@ public:
     spawnIn = 1.3f;
     dist = 0;
     lives = LIVES;
+    healed = 0;
     rows = 0;
     lastLane = -1;
     hurtUntil = jumpAt = lastPress = eggAt = 0;
@@ -110,6 +112,7 @@ private:
 
   SoloRun  run;
   Obst     obs[MAX_OBS];
+  int      healed = 0;
   int      lane = 1, lives = LIVES, rows = 0, lastLane = -1, lastDir = 0;
   float    laneX = 1, speed = SPEED0, spawnIn = 1, dist = 0;
   uint32_t hurtUntil = 0, jumpAt = 0, lastPress = 0, eggAt = 0;
@@ -162,6 +165,10 @@ private:
     run.score++;
     speed = min(SPEED_MAX, speed + SPEED_UP);
     if (run.score % 10 == 0) c.out.tone(1175, 40);
+    if (run.score / HEAL_AT > healed) {
+      healed = run.score / HEAL_AT;
+      if (lives < LIVES) { lives++; c.out.sfx(Sfx::LevelUp); c.fx.flash(rgb(0, 90, 30), 200); }
+    }
   }
 
   // Полосы, в которых дино может оказаться к новому ряду: между соседними

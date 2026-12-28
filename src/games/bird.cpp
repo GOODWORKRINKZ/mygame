@@ -9,14 +9,17 @@
 //  известную всем забаву в игру на выбор: успеть нырнуть или обойтись.
 //  Монета в щели всегда висит у края: безопасно или с монетой.
 //  Каждые десять труб — ночь или день, дальше трубы начинают ездить.
+//  Жизней три: задел трубу — теряешь перо и секунду летишь насквозь.
+//  С одной жизнью новичок играл шесть секунд и бросал.
 //
 //  Матрица — тот же полёт в четыре столбца: птица слева, трубы едут.
 
 namespace {
 
 const float BX = 26.0f;                    // где на экране птица
-const float GRAV = 270.0f, FLAP = -84.0f, DIVE = 150.0f;
-const int   PIPE_W = 11, PIPES = 4;
+const float GRAV = 230.0f, FLAP = -77.0f, DIVE = 140.0f;
+const int   PIPE_W = 11, PIPES = 4, FEATHERS = 3;
+const uint32_t SAFE_MS = 1500;             // столько после удара летим сквозь трубы
 const float GROUND = 61.0f;
 
 const Note T_BIRD[] = { {784, 80}, {988, 80}, {1175, 80}, {0, 80}, {988, 80}, {1175, 200} };
@@ -44,6 +47,7 @@ public:
       "СИНЯЯ = КАМНЕМ ВНИЗ",
       "ЛЕТИ МЕЖДУ ТРУБ",
       "МОНЕТА = +2 ОЧКА",
+      "10 ТРУБ = ЖИЗНЬ",
     };
     return { L, (uint8_t)(sizeof(L) / sizeof(L[0])) };
   }
@@ -55,8 +59,9 @@ public:
     flying = false;
     passed = 0;
     ground = 0;
-    flapAt = diveAt = deadAt = 0;
+    flapAt = diveAt = deadAt = safeUntil = 0;
     dead = false;
+    lives = FEATHERS;
     for (int i = 0; i < PIPES; i++) { pipe[i].x = 150.0f + i * SPACING; fill(pipe[i], i); }
   }
 
@@ -91,7 +96,11 @@ public:
       ground += v * c.dt;
       if (flying) movePipes(v, c);
     }
-    if (y >= GROUND - 4) { y = GROUND - 4; crash(c); }
+    if (y >= GROUND - 4) {
+      y = GROUND - 4;
+      crash(c);
+      if (!dead) vy = FLAP * 1.15f;                          // отскочила от земли
+    }
     if (dead && c.now >= deadAt + 700) { run.finish(c); return; }
     render(c);
     oled(c);
@@ -104,16 +113,16 @@ private:
   SoloRun  run;
   Pipe     pipe[PIPES];
   float    y = 32, vy = 0, ground = 0;
-  int      passed = 0;
+  int      passed = 0, lives = FEATHERS;
   bool     flying = false, dead = false;
-  uint32_t flapAt = 0, diveAt = 0, deadAt = 0;
+  uint32_t flapAt = 0, diveAt = 0, deadAt = 0, safeUntil = 0;
 
-  float speed() const { float s = 43.0f + passed * 0.8f; return s > 78 ? 78 : s; }
+  float speed() const { float s = 36.0f + passed * 0.6f; return s > 72 ? 72 : s; }
   float centre(const Pipe& p, uint32_t now) const { return p.gy + p.amp * sinf(now * 0.0017f + p.ph); }
 
   void fill(Pipe& p, int order) {
-    int n = passed + order, g = n < 4 ? 37 - n * 2 : 29 - n / 4;             // первые четыре — пошире
-    p.gap = (uint8_t)(g < 20 ? 20 : g);
+    int n = passed + order, g = n < 4 ? 42 - n * 2 : 34 - n / 4;             // первые четыре — пошире
+    p.gap = (uint8_t)(g < 22 ? 22 : g);
     p.amp = passed + order >= 14 ? min(10.0f, 3.0f + (passed - 10) * 0.25f) : 0;
     p.ph = random(628) / 100.0f;
     float lo = p.gap / 2 + 4 + p.amp, hi = GROUND - p.gap / 2 - 4 - p.amp;
@@ -145,7 +154,11 @@ private:
         run.score++;
         c.out.tone((uint16_t)(880 + (passed % 10) * 60), 40);
         c.out.buzz(14);
-        if (passed % 10 == 0) { c.out.sfx(Sfx::LevelUp); c.fx.flash(theme(), 300); }
+        if (passed % 10 == 0) {                              // десяток — перо обратно
+          lives = min(FEATHERS, lives + 1);
+          c.out.sfx(Sfx::LevelUp);
+          c.fx.flash(theme(), 300);
+        }
       }
       bool inX = BX + 5 > p.x && BX - 5 < p.x + PIPE_W;
       if (inX && (y - 3.5f < cy - half || y + 3.5f > cy + half)) crash(c);
@@ -153,7 +166,15 @@ private:
   }
 
   void crash(Ctx& c) {
-    if (dead) return;
+    if (dead || c.now < safeUntil) return;
+    if (--lives > 0) {                                       // потеряла перо, но летит дальше
+      safeUntil = c.now + SAFE_MS;
+      vy = FLAP * 0.8f;
+      c.out.sfx(Sfx::Error);
+      c.out.buzzPattern(2, 70, 50);
+      c.fx.flash(rgb(160, 0, 0), 200);
+      return;
+    }
     dead = true;
     deadAt = c.now;
     vy = -60;
@@ -181,13 +202,14 @@ private:
     }
     float by = y / 16.0f - 0.5f;
     by = by < 0 ? 0 : by > 3 ? 3 : by;
-    L.addAAXY(MATRIX_COL0, by, dead ? rgb(255, 0, 0) : rgb(255, 190, 0));
-    // зелёный рукав вспыхивает взмахом, синий — нырком; фон — путь к десятку
+    bool blink = c.now < safeUntil && ((c.now / 80) & 1);
+    L.addAAXY(MATRIX_COL0, by, dead || blink ? rgb(255, 0, 0) : rgb(255, 190, 0));
+    // зелёный рукав вспыхивает взмахом, синий — нырком; фон: жизни и путь к десятку
     int ten = passed % 10;
     for (int i = 0; i < 8; i++) {
       float a = 1.0f - (c.now - flapAt) / 260.0f - i * 0.10f, d = 1.0f - (c.now - diveAt) / 260.0f - i * 0.10f;
       Color base = i < ten * 8 / 10 ? rgb(40, 28, 0) : rgb(3, 2, 0);
-      L.set(ARM_P1, i, base);
+      L.set(ARM_P1, i, i < lives ? rgb(110, 14, 14) : rgb(3, 2, 0));
       L.set(ARM_P2, i, base);
       if (flapAt && a > 0) L.add(ARM_P1, i, colScale(COL_P1, (uint8_t)(a * 200)));
       if (diveAt && d > 0) L.add(ARM_P2, i, colScale(COL_P2, (uint8_t)(d * 200)));
@@ -235,7 +257,8 @@ private:
     // птица: чёрная подложка, рисунок, наклон — смещением носа
     int f = dead ? 1 : c.now - flapAt < 90 ? 2 : (c.now / 110) & 1;
     int by = (int)y;
-    for (int pass = 0; pass < 2; pass++)
+    bool ghost = !dead && c.now < safeUntil && ((c.now / 80) & 1);
+    for (int pass = 0; pass < (ghost ? 1 : 2); pass++)
       for (int r = 0; r < 9; r++) {
         uint16_t bits = SPR_BIRD[f][r];
         int a = 0, b = 12;
@@ -257,6 +280,8 @@ private:
     int w = Display::textWidth(t, 2);
     g.fillRect(64 - w / 2 - 2, 0, w + 3, 16, SSD1306_BLACK);
     c.dpy.textCentered(1, t, 2);
+    g.fillRect(0, 0, 31, 10, SSD1306_BLACK);
+    for (int i = 0; i < FEATHERS; i++) Gfx::heart(g, 1 + i * 10, 1, i < lives);
     if (!flying) {
       g.fillRect(44, 22, 84, 21, SSD1306_BLACK);
       c.dpy.text(48, 24, "ЗЕЛЕНАЯ=ВЗМАХ", 1);

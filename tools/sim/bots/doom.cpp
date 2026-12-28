@@ -6,10 +6,12 @@
 #include "../../../src/games/doom.cpp"
 #undef private
 
+static Eyes<DoomGame> eyes;
 static void bot(BotIo& io) {
-  DoomGame& g = s_game;
   io.p1 = io.p2 = false;
-  if (botRestart(io, g.run)) return;
+  if (botRestart(io, s_game.run)) return;
+  DoomGame& g = eyes.look(s_game, io.ms);
+  if (human.on()) g.v = s_game.v;                            // свой поворот чувствует, врагов видит с задержкой
   // цель: ближайший видимый демон, иначе аптечка, иначе — по карте расстояний к ближайшему
   float best = 1e9f, tx = 0, ty = 0;
   bool any = false;

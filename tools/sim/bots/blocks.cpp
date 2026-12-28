@@ -37,6 +37,8 @@ static void bot(BotIo& io) {
   static BotTap left, right;
   static BotChord both;
   static int wantX = 0, wantRot = 0, seenKind = -1, seenLines = -1, seenScore = -1;
+  static uint32_t thinkAt = 0;
+  float skill = human.on() ? 1.0f - human.slip / 110.0f : io.skill;
   if (botRestart(io, g.run)) return;
   if (both.busy(io)) return;
   bool busyL = left.busy(io, io.p2), busyR = right.busy(io, io.p1);
@@ -48,13 +50,16 @@ static void bot(BotIo& io) {
     float best = -1e9f;
     for (int r = 0; r < 4; r++)
       for (int x = -2; x < W; x++) {
-        float value = rate(g, x, r) + botGauss(0.8f * (1 - io.skill));
+        float value = rate(g, x, r) + botGauss(0.8f * (1 - skill));
         if (value > best) { best = value; wantX = x; wantRot = r; }
       }
+    thinkAt = io.ms + (uint32_t)(human.react * 2.2f);         // куда бы её пристроить
   }
-  if (g.rot != wantRot) both.press(io, 40, (uint32_t)random(60, 120));
-  else if (g.px < wantX) right.press(io, io.p1, 50, (uint32_t)random(50, 100));
-  else if (g.px > wantX) left.press(io, io.p2, 50, (uint32_t)random(50, 100));
+  if (io.ms < thinkAt) return;
+  uint32_t slow = (uint32_t)(human.react * 0.4f);
+  if (g.rot != wantRot) both.press(io, 40, slow + (uint32_t)random(60, 120));
+  else if (g.px < wantX) right.press(io, io.p1, 50, slow + (uint32_t)random(50, 100));
+  else if (g.px > wantX) left.press(io, io.p2, 50, slow + (uint32_t)random(50, 100));
   else both.press(io, 320, 90);                              // подержать — уронить
 }
 static BotReg s_reg("blocks", bot);

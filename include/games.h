@@ -36,7 +36,7 @@ Game* gameBird();       // ПТИЦА — между труб
 Game* game2048();       // 2048 на матрице 4x4
 Game* gameBlocks();     // БЛОКИ
 Game* gameMaze();       // ЛАБИРИНТ с минотавром
-Game* gameColors();     // ЦВЕТА — три в ряд
+Game* gameColors();     // ЦВЕТА — три рядом
 Game* gameSimon();      // САЙМОН — запомни и повтори
 // ---- вместе ----
 Game* gameLander();     // ЛУНОЛЕТ — у каждого свой двигатель

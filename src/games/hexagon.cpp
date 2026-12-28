@@ -8,9 +8,13 @@
 //  Стены сходятся к центру, ты — стрелка на орбите вокруг него.
 //  СИНЯЯ крутит влево, ЗЕЛЁНАЯ вправо, больше ничего не нужно.
 //  Мир вертится, пульсирует в такт и раз в несколько секунд меняет
-//  направление. Каждая ступень быстрее предыдущей. Первые секунды —
-//  разминка: щели в полкруга и стены пореже. Без неё новичок погибал
-//  на первой же стене, не успев понять, чем управляет.
+//  направление. Каждая ступень быстрее предыдущей. Первые полминуты —
+//  разминка: щели шире, стены реже, маячок показывает, куда бежать.
+//
+//  Экран вдвое шире, чем выше, поэтому на тоннель смотрим под углом:
+//  круг мира на экране — овал, и стена видна целиком, едва появилась.
+//  Раньше щель сверху или снизу выезжала из-за края за 0,7 с до удара,
+//  а перебежать напротив стоило 0,56 с: успеть было нельзя.
 //
 //  Кольцо матрицы показывает ближайшую стену в том же повороте, что и
 //  экран: цвет — стена, темно — щель, белое — ты. Боковым зрением
@@ -19,20 +23,22 @@
 namespace {
 
 const float CX = 64.0f, CY = 32.0f;          // сцена на весь экран
-const float R_ME = 10.5f, R_CORE = 6.0f, R_FAR = 76.0f;
-const float TURN = 5.6f;                      // рад/с
+const float TILT = 1.9f;                      // во сколько раз мир растянут по ширине
+const float R_ME = 9.0f, R_CORE = 4.5f, R_FAR = 34.0f;
+const float TURN = 5.0f;                      // рад/с
 const float SECT = 1.0471976f;                // 60 градусов
+const float GRACE = 0.17f;                    // задел угол стены — соскользнул в щель
 const int   MAX_WALLS = 10;
-const float WARM_UP = 12.0f;                  // секунд разминки
+const float WARM_UP = 30.0f;                  // секунд разминки
 
 struct Step { uint16_t at; const char* name; float v; float spin; };
 const Step STEPS[] = {                        // at — десятые доли секунды
-  {   0, "ТОЧКА",      27.0f, 0.5f },
-  { 100, "ЛИНИЯ",      31.0f, 0.8f },
-  { 200, "ТРЕУГОЛЬНИК", 35.0f, 1.1f },
-  { 300, "КВАДРАТ",    39.0f, 1.3f },
-  { 450, "ПЕНТАГОН",   43.0f, 1.6f },
-  { 600, "ГЕКСАГОН",   48.0f, 1.9f },
+  {   0, "ТОЧКА",      10.5f, 0.25f },
+  { 200, "ЛИНИЯ",      11.8f, 0.40f },
+  { 400, "ТРЕУГОЛЬНИК", 13.2f, 0.65f },
+  { 600, "КВАДРАТ",    15.0f, 0.90f },
+  { 850, "ПЕНТАГОН",   17.0f, 1.15f },
+  { 1100, "ГЕКСАГОН",  19.0f, 1.40f },
 };
 const int STEP_N = sizeof(STEPS) / sizeof(STEPS[0]);
 
@@ -97,7 +103,7 @@ public:
       if (run.result(in, c, "ГЕКСАГОН", line, theme())) { reset(); playMusic(c); }
       return;
     }
-    if (fresh) { fresh = false; flipAt = c.now + 3500; bannerUntil = c.now + 1100; }
+    if (fresh) { fresh = false; flipAt = c.now + 3500; bannerUntil = c.now + 1800; }
 
     time += c.dt;
     run.score = (int)(time * 10.0f);
@@ -119,7 +125,7 @@ public:
     for (auto& w : walls) {
       if (!w.on) continue;
       w.r -= v * c.dt;
-      if (w.r < R_CORE - 4) w.on = false;
+      if (w.r < R_CORE - TH) w.on = false;
     }
     untilNext -= v * c.dt;
     if (untilNext <= 0) spawn(v);
@@ -132,7 +138,7 @@ public:
       float to = norm(me + turn);
       bool side = false;
       for (auto& w : walls)
-        if (w.on && w.r < R_ME + 2.0f && w.r + TH > R_ME - 2.5f && (w.mask >> sector(to) & 1)) side = true;
+        if (w.on && w.r < R_ME + 1.4f && w.r + TH > R_ME - 1.4f && (w.mask >> sector(to) & 1)) side = true;
       if (!side) me = to;
       if ((in.p1.pressed || in.p2.pressed)) c.out.tone(1200, 8);
     }
@@ -140,7 +146,8 @@ public:
     // ---- лоб в лоб ----
     for (auto& w : walls) {
       if (!w.on || !(w.mask >> sector(me) & 1)) continue;
-      if (w.r < R_ME + 1.6f && w.r + TH > R_ME) {
+      if (w.r < R_ME + 1.1f && w.r + TH > R_ME) {
+        if (slip(w)) { c.out.tone(330, 12); continue; }
         c.out.buzzPattern(2, 90, 50);
         run.finish(c);
         return;
@@ -151,7 +158,7 @@ public:
   }
 
 private:
-  static constexpr float TH = 5.5f;            // толщина стены
+  static constexpr float TH = 3.2f;            // толщина стены
   SoloRun  run;
   Wall     walls[MAX_WALLS];
   float    me = 0, rot = 0, dir = 1, time = 0, untilNext = 0;
@@ -170,6 +177,17 @@ private:
   }
   static int sector(float a) { int s = (int)(norm(a) / SECT); return s > 5 ? 5 : s; }
 
+  // Щель совсем рядом — стрелка соскальзывает в неё, а не гибнет.
+  bool slip(const Wall& w) {
+    for (float d : { GRACE, -GRACE }) {
+      if (w.mask >> sector(me + d) & 1) continue;
+      float edge = sector(me + d) * SECT;                    // ближний край открытого сектора
+      me = norm(d > 0 ? edge + 0.02f : edge + SECT - 0.02f);
+      return true;
+    }
+    return false;
+  }
+
   void push(uint8_t mask, float need) { if (qn < 12) { queue[qn] = mask; space[qn] = need; qn++; } }
 
   // Узоры. need — на сколько секторов в худшем случае придётся перебежать.
@@ -177,15 +195,15 @@ private:
     qn = qi = 0;
     int g = (int)random(6), d = random(2) ? 1 : 5;
     auto gap = [](int s) { return (uint8_t)(0x3F & ~(1 << (s % 6))); };
-    if (time < WARM_UP * 0.75f) {                            // щель в три сектора, потом в два
-      bool half = time < WARM_UP * 0.4f;
+    if (time < WARM_UP * 0.7f) {                             // щель в три сектора, потом в два
+      bool half = time < WARM_UP * 0.35f;
       for (int i = 0; i < 2; i++) {
         int s = g + i * d * 2;
         push((uint8_t)(gap(s) & gap(s + 1) & (half ? gap(s + 2) : 0x3F)), i ? 2 : 3);
       }
       return;
     }
-    int kind = (int)random(level < 1 ? 3 : level < 3 ? 5 : 6);
+    int kind = (int)random(level < 2 ? 3 : level < 4 ? 5 : 6);
     switch (kind) {
       case 0: push(gap(g), 3); push(gap(g + 3), 3); break;                       // щель напротив
       case 1: for (int i = 0; i < 4; i++) push(gap(g + i * d), i ? 1 : 3); break; // лесенка
@@ -209,8 +227,19 @@ private:
     qi++;
     float need = qi < qn ? space[qi] : 3.0f;
     // время на перебежку + запас на реакцию, переведённые в путь стены
-    untilNext = TH + v * (need * SECT / TURN + 0.20f + 0.5f * max(0.0f, 1.0f - time / WARM_UP));
-    if (untilNext < TH * 1.6f) untilNext = TH * 1.6f;
+    untilNext = TH + v * (need * SECT / TURN + 0.32f + 0.55f * max(0.0f, 1.0f - time / WARM_UP));
+  }
+
+  // Маячок разминки: кружок в той щели, до которой ближе.
+  void beacon(Adafruit_SSD1306& g, const Wall& w) const {
+    float best = 9, at = 0;
+    for (int s = 0; s < 6; s++) {
+      if (w.mask >> s & 1) continue;
+      float mid = (s + 0.5f) * SECT, d = fabsf(remainderf(mid - me, 6.2831853f));
+      if (d < best) { best = d; at = mid; }
+    }
+    float r = w.r + TH / 2;
+    g.fillCircle((int)(CX + cosf(at + rot) * r * TILT), (int)(CY + sinf(at + rot) * r), 2, SSD1306_WHITE);
   }
 
   void render(Ctx& c) {
@@ -252,31 +281,30 @@ private:
     if (!c.dpy.ready()) return;
     Adafruit_SSD1306& g = c.dpy.gfx();
     c.dpy.clear();
-    float pulse = 1.0f + 0.10f * (1.0f - (c.now % 400) / 400.0f);
-    float cs[6], sn[6];
-    for (int i = 0; i < 6; i++) { cs[i] = cosf(i * SECT + rot); sn[i] = sinf(i * SECT + rot); }
+    float pulse = 1.0f + 0.05f * (1.0f - (c.now % 400) / 400.0f);
+    float cs[6], sn[6];                                      // лучи секторов уже в пикселях экрана
+    for (int i = 0; i < 6; i++) { cs[i] = cosf(i * SECT + rot) * TILT; sn[i] = sinf(i * SECT + rot); }
 
-    // лучи-границы секторов пунктиром
+    // границы секторов пунктиром
     for (int i = 0; i < 6; i++)
-      for (float r = R_CORE + 6 + (float)((c.now / 40) % 5); r < 74; r += 5)
+      for (float r = R_CORE + 4 + (float)((c.now / 60) % 4); r < R_FAR; r += 4)
         g.drawPixel((int)(CX + cs[i] * r), (int)(CY + sn[i] * r), SSD1306_WHITE);
 
+    const Wall* near = nullptr;
     for (auto& w : walls) {
       if (!w.on) continue;
+      if (w.r > R_ME && (!near || w.r < near->r)) near = &w;
       float r0 = w.r * pulse, r1 = (w.r + TH) * pulse;
       if (r0 < R_CORE) r0 = R_CORE;
       if (r1 <= r0) continue;
       for (int s = 0; s < 6; s++) {
         if (!(w.mask >> s & 1)) continue;
         int n = (s + 1) % 6;
-        float x[4] = { cs[s] * r0, cs[n] * r0, cs[n] * r1, cs[s] * r1 };
-        float y[4] = { sn[s] * r0, sn[n] * r0, sn[n] * r1, sn[s] * r1 };
-        bool seen = false;
-        for (int k = 0; k < 4; k++) if (fabsf(x[k]) < 70 && fabsf(y[k]) < 38) seen = true;
-        if (!seen) continue;
-        Gfx::quad(g, CX + x[0], CY + y[0], CX + x[1], CY + y[1], CX + x[2], CY + y[2], CX + x[3], CY + y[3], SSD1306_WHITE);
+        Gfx::quad(g, CX + cs[s] * r0, CY + sn[s] * r0, CX + cs[n] * r0, CY + sn[n] * r0,
+                  CX + cs[n] * r1, CY + sn[n] * r1, CX + cs[s] * r1, CY + sn[s] * r1, SSD1306_WHITE);
       }
     }
+    if (near && time < WARM_UP && ((c.now / 140) & 1)) beacon(g, *near);
 
     // сердце мира
     float rc = R_CORE * pulse;
@@ -285,31 +313,27 @@ private:
       g.fillTriangle((int)CX, (int)CY, (int)(CX + cs[s] * rc), (int)(CY + sn[s] * rc), (int)(CX + cs[n] * rc), (int)(CY + sn[n] * rc), SSD1306_BLACK);
       g.drawLine((int)(CX + cs[s] * rc), (int)(CY + sn[s] * rc), (int)(CX + cs[n] * rc), (int)(CY + sn[n] * rc), SSD1306_WHITE);
     }
-    // стрелка игрока
-    float a = me + rot;
-    float r = R_ME * pulse;
-    float tx = CX + cosf(a) * (r + 2.4f), ty = CY + sinf(a) * (r + 2.4f);
-    float lx = CX + cosf(a - 0.26f) * (r - 1.6f), ly = CY + sinf(a - 0.26f) * (r - 1.6f);
-    float rx = CX + cosf(a + 0.26f) * (r - 1.6f), ry = CY + sinf(a + 0.26f) * (r - 1.6f);
-    g.fillTriangle((int)lroundf(tx), (int)lroundf(ty), (int)lroundf(lx), (int)lroundf(ly), (int)lroundf(rx), (int)lroundf(ry), SSD1306_WHITE);
+    // стрелка игрока смотрит наружу и на любом боку одного размера
+    float dx = cosf(me + rot) * TILT, dy = sinf(me + rot);
+    float px = CX + dx * R_ME * pulse, py = CY + dy * R_ME * pulse, len = sqrtf(dx * dx + dy * dy);
+    dx /= len;
+    dy /= len;
+    g.fillCircle((int)lroundf(px), (int)lroundf(py), 4, SSD1306_BLACK);
+    g.fillTriangle((int)lroundf(px + dx * 4), (int)lroundf(py + dy * 4), (int)lroundf(px - dx * 2 - dy * 3), (int)lroundf(py - dy * 2 + dx * 3),
+                   (int)lroundf(px - dx * 2 + dy * 3), (int)lroundf(py - dy * 2 - dx * 3), SSD1306_WHITE);
 
     char t[8];
     snprintf(t, sizeof t, "%d", run.score);
     int w = Display::textWidth(t, 1);
     g.fillRect(0, 0, w + 3, 9, SSD1306_BLACK);
     c.dpy.text(1, 0, t, 1);
-    if (run.best) {
-      snprintf(t, sizeof t, "%d", run.best);
-      w = Display::textWidth(t, 1);
+    // справа — рекорд, а в начале ступени её имя: щели внизу оно не заслоняет
+    snprintf(t, sizeof t, "%d", run.best);
+    const char* right = c.now < bannerUntil ? STEPS[level].name : run.best ? t : "";
+    if (right[0]) {
+      w = Display::textWidth(right, 1);
       g.fillRect(OLED_WIDTH - w - 2, 0, w + 2, 9, SSD1306_BLACK);
-      c.dpy.text(OLED_WIDTH - w, 0, t, 1);
-    }
-    if (c.now < bannerUntil) {
-      int bw = Display::textWidth(STEPS[level].name, 1) + 8;
-      g.fillRect(64 - bw / 2, 52, bw, 12, SSD1306_WHITE);
-      g.setTextColor(SSD1306_BLACK);
-      c.dpy.textCentered(54, STEPS[level].name, 1);
-      g.setTextColor(SSD1306_WHITE);
+      c.dpy.text(OLED_WIDTH - w, 0, right, 1);
     }
     c.dpy.flush();
   }

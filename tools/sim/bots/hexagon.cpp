@@ -6,16 +6,26 @@
 #include "../../../src/games/hexagon.cpp"
 #undef private
 
+static Eyes<HexagonGame> eyes;
+
+// Живой игрок знает только то, что помещается на экран 128x64.
+static bool onScreen(const HexagonGame& g, const Wall& w, int s) {
+  float a = (s + 0.5f) * SECT + g.rot;
+  return fabsf(cosf(a) * w.r * TILT) < 63 && fabsf(sinf(a) * w.r) < 31;
+}
 static void bot(BotIo& io) {
-  HexagonGame& g = s_game;
   io.p1 = io.p2 = false;
-  if (botRestart(io, g.run)) return;
+  if (botRestart(io, s_game.run)) return;
+  HexagonGame& g = eyes.look(s_game, io.ms);
+  g.me = s_game.me;                                        // где он сам, рука помнит
+  float ago = STEPS[g.level].v * human.react / 1000.0f;
   const Wall* near = nullptr;
-  for (auto& w : g.walls) if (w.on && w.r + 5.5f > R_ME && (!near || w.r < near->r)) near = &w;
+  for (auto& w : g.walls) if (w.on && w.r - ago + HexagonGame::TH > R_ME && (!near || w.r < near->r)) near = &w;
   if (!near) return;
   float best = 9, go = 0;
   for (int s = 0; s < 6; s++) {
     if (near->mask >> s & 1) continue;
+    if (human.on() && !onScreen(g, *near, s)) continue;
     float mid = (s + 0.5f) * SECT, d = remainderf(mid - g.me, 6.2831853f);
     if (fabsf(d) < best) { best = fabsf(d); go = d; }
   }

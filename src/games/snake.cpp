@@ -67,8 +67,8 @@ public:
     if (starX >= 0 && c.now >= starEnd) starX = -1;
 
     if (c.now >= nextStep) {
-      int ms = 175 - level * 9 - eaten * 3;
-      if (ms < 70) ms = 70;
+      int ms = 215 - level * 12 - eaten * 3;
+      if (ms < 80) ms = 80;
       nextStep = c.now + (uint32_t)ms;
       if (qn) { dir = (dir + q[0]) & 3; q[0] = q[1]; qn--; }
       if (!step(c)) return;

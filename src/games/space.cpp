@@ -16,6 +16,7 @@ namespace {
 const int   SKY = Gfx::TOP;
 const float SHIP_Y = 58.0f;
 const int   MAX_FOES = 16, MAX_SHOTS = 14, MAX_BOMBS = 5;
+const uint32_t AIM_MS = 650;               // босс сперва замахивается: иначе от веера не уйти
 
 // 11x8, по два кадра
 const uint16_t SPR_FOE[3][2][8] = {
@@ -138,12 +139,18 @@ private:
   uint8_t  starX[18];
   float    starY[18];
   float    x = 64, vx = 0, formX = 0, formV = 14, formY = 0, ufoX = 0, ufoV = 30;
-  int      lives = 3, bombs = 2, wave = 0, total = 1;
-  bool     shield = false, bothWas = false, ufoOn = false;
+  int      lives = 3, bombs = 2, wave = 0, total = 1, volley = 0;
+  bool     shield = false, bothWas = false, ufoOn = false, aimWas = false;
   uint32_t tripleUntil = 0, safeUntil = 0, fireAt = 0, bombFlash = 0, foeFire = 0, diveAt = 0;
   uint32_t nextWaveAt = 0, waveAt = 0, ufoAt = 0;
 
   int left() const { int n = 0; for (auto& f : foes) if (f.on) n++; return n; }
+  int bossHp() const { return 28 + (wave - 1) / 5 * 22; }
+  const Foe* boss() const { for (auto& f : foes) if (f.on && f.mode == BOSS) return &f; return nullptr; }
+  bool aiming(uint32_t now) const { return boss() && foeFire - now < AIM_MS; }
+  // Веер босса: место на корабль между пулями остаётся всегда.
+  int   fan() const { return wave > 5 && (volley & 1) ? 2 : 1; }
+  float fanSpeed() const { return min(38.0f, 24.0f + (wave - 1) / 5 * 5.0f); }
 
   void add(Mode m, uint8_t type, float hx, float y, float t, int hp) {
     for (auto& f : foes) {
@@ -182,10 +189,13 @@ private:
         diveAt = now + 1200;
         break;
       case 3:                                               // метеоры
-        for (int i = 0; i < 13; i++) add(ROCK, (uint8_t)random(3), (float)random(8, 120), (float)(SKY - 8 - i * 17), 0, 2 + (lap > 0));
+        for (int i = 0; i < 9 + min(lap, 3) * 2; i++)
+          add(ROCK, (uint8_t)random(3), (float)random(8, 120), (float)(SKY - 8 - i * (25 - min(lap, 3) * 3)), 0, 1 + min(lap, 2));
         break;
       default:                                              // босс
-        add(BOSS, 0, 64, SKY - 20.0f, 0, 34 + lap * 22);
+        add(BOSS, 0, 64, SKY - 20.0f, 0, bossHp());
+        foeFire = now + 2600;
+        shield = true;                                       // перед боссом — щит в подарок
         break;
     }
     total = left();
@@ -291,11 +301,12 @@ private:
           if (f.y > 68) { f.y = SKY - 6.0f; f.mode = FORM; f.hx = f.x - formX; }
           break;
         case ROCK:
-          f.y += (26.0f + (f.type * 7) + wave * 1.2f) * c.dt;
+          f.y += (17.0f + (f.type * 5) + wave * 1.2f) * c.dt;
           f.x += sinf(f.t + f.hx) * 6.0f * c.dt;
           if (f.y > 70) f.on = false;
           break;
         case BOSS:
+          if (aiming(c.now)) f.t -= c.dt;                    // замахнулся — замер
           f.y += (SKY + 12 - f.y) * min(1.0f, c.dt * 1.4f);
           f.x = 64 + 42 * sinf(f.t * 0.8f);
           break;
@@ -313,12 +324,17 @@ private:
       foeFire = c.now + (uint32_t)max(320, 1250 - wave * 45);
       Foe* f = pick();
       if (f && f->mode == BOSS) {
-        int spread = ((c.now / 4000) & 1) ? 2 : 1;
-        for (int i = -spread; i <= spread; i++) shoot(f->x + i * 5, f->y + 10, i * 13.0f, 40, true);
-        foeFire = c.now + (spread == 2 ? 1150 : 700);
+        for (int i = -fan(); i <= fan(); i++) shoot(f->x + i * 8, f->y + 10, i * 19.0f, fanSpeed(), true);
+        volley++;
+        foeFire = c.now + (uint32_t)max(1100, 1900 - (wave - 1) / 5 * 200);
+        c.out.slide(700, 200, 120);
       } else if (f && f->mode != ROCK) {
         shoot(f->x, f->y + 5, 0, 36.0f + wave, true);
       }
+    }
+    if (aiming(c.now) != aimWas) {
+      aimWas = !aimWas;
+      if (aimWas) c.out.slide(300, 900, 240);
     }
     if (c.now >= diveAt && (wave - 1) % 5 != 0) {
       diveAt = c.now + (uint32_t)max(700, 2100 - wave * 70);
@@ -352,7 +368,7 @@ private:
 
   void hurt(Ctx& c) {
     if (c.now < safeUntil) return;
-    safeUntil = c.now + 1700;
+    safeUntil = c.now + 2300;
     if (shield) {
       shield = false;
       c.out.slide(1200, 300, 200);
@@ -434,7 +450,7 @@ private:
     static const Color KIND[] = { rgb(150, 0, 90), rgb(120, 60, 0), rgb(90, 0, 160) };
     for (auto& f : foes) {
       if (!f.on || f.y < SKY - 6) continue;
-      Color cc = f.mode == BOSS ? rgb(255, 40, 0) : f.mode == ROCK ? rgb(60, 40, 20) : KIND[f.type];
+      Color cc = f.mode == BOSS ? (aiming(c.now) && ((c.now / 60) & 1) ? rgb(255, 255, 255) : rgb(255, 40, 0)) : f.mode == ROCK ? rgb(60, 40, 20) : KIND[f.type];
       if (f.mode == BOSS) for (int d = -16; d <= 16; d += 16) Gfx::minimap(L, f.x + d, f.y - SKY, 128, Gfx::H, colScale(cc, 130));
       else Gfx::minimap(L, f.x, f.y - SKY, 128, Gfx::H, colScale(cc, 110));
     }
@@ -478,6 +494,12 @@ private:
       if (f.mode == BOSS) {
         g.fillRect(fx - 17, fy - 16, 34, 32, SSD1306_BLACK);
         Gfx::sprite16(g, SPR_BOSS[frame], fx - 16, fy - 16, 2);
+        if (aiming(c.now)) {                                 // заряд растёт у пасти
+          int r = 2 + (int)((AIM_MS - (foeFire - c.now)) * 4 / AIM_MS);
+          g.fillCircle(fx, fy + 13, r + 1, SSD1306_BLACK);
+          g.fillCircle(fx, fy + 13, r, SSD1306_WHITE);
+          if ((c.now / 60) & 1) for (int i = -fan(); i <= fan(); i++) g.drawFastVLine(fx + i * 8 + i * 4, fy + 18, 3, SSD1306_WHITE);
+        }
       } else if (f.mode == ROCK) {
         int r = 4 + f.type;
         g.fillCircle(fx, fy, r, SSD1306_BLACK);
@@ -542,7 +564,7 @@ private:
     }
     // шкала босса
     for (auto& f : foes)
-      if (f.on && f.mode == BOSS) Ui::bar(c.dpy, 34, 62 - 46, 60, 4, f.hp * 100 / (34 + (wave - 1) / 5 * 22));
+      if (f.on && f.mode == BOSS) Ui::bar(c.dpy, 34, 62 - 46, 60, 4, f.hp * 100 / bossHp());
     if (c.now - waveAt < 1200) {
       snprintf(t, sizeof t, "ВОЛНА %d", wave);
       c.dpy.textCentered(38, t, 1);

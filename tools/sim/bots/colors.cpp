@@ -36,10 +36,10 @@ static void bot(BotIo& io) {
   if (busyL || busyR || g.ph != ColorsGame::Ph::Fall || g.drop) return;
   if (planned != g.blocks) {                                 // новый блок — подумать
     planned = g.blocks;
-    thinkAt = io.ms + (uint32_t)random(180, 380);
+    thinkAt = io.ms + (uint32_t)(random(180, 380) + human.react);
     target = g.fcol;
     for (int x = 0; x < N; x++) if (rate(g, x) > rate(g, target)) target = x;
-    if (random(100) < (int)(60 * (1 - io.skill))) target = (int)random(N);
+    if (random(100) < (int)(human.on() ? human.slip * 0.35f : 60 * (1 - io.skill))) target = (int)random(N);
   }
   if (io.ms < thinkAt) return;
   if (target > g.fcol) right.press(io, io.p1, 60, (uint32_t)random(50, 120));

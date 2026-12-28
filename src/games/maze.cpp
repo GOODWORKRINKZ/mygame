@@ -175,7 +175,7 @@ private:
     my = exitY + 0.5f;
     wanderX = exitX;
     wanderY = exitY;
-    bullWakes = now + 5000;
+    bullWakes = now + (level < 4 ? 9000 : 6000);
     startedAt = now;
     bannerUntil = now + 1400;
     flowAt = beatAt = 0;
@@ -292,7 +292,7 @@ private:
     bool sees = Ray::sees(eye, v.x, v.y, cellAt);
     if (sees && !bullSees) { c.out.slide(140, 60, 420); c.out.buzz(120); }
     bullSees = sees;
-    bool chase = sees || away < 6 + level;
+    bool chase = sees || away < 4 + level;
     const uint8_t* map = chase ? path : bullPath;
     if (!chase && (int)mx == wanderX && (int)my == wanderY) {
       wanderX = (int)random(s_rooms) * 2 + 1;

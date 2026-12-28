@@ -6,11 +6,10 @@
 #include "../../../src/games/snake.cpp"
 #undef private
 
-static void bot(BotIo& io) {
-  SnakeGame& g = s_game;
+static void plan(BotIo& io, SnakeGame& g) {
   static uint32_t busy = 0;
   static int planned = -1, headWas = -1;
-  if (botRestart(io, g.run)) return;
+  if (botRestart(io, s_game.run)) return;
   if (io.p1 || io.p2) { if (io.ms >= busy) io.p1 = io.p2 = false; return; }
   int head = g.by[0] * GW + g.bx[0];
   if (head == headWas) return;
@@ -40,7 +39,22 @@ static void bot(BotIo& io) {
     int v = d[ny][nx] == 9999 ? 5000 : d[ny][nx];
     if (v < bestV) { bestV = v; best = k; }
   }
+  if (best && human.on() && random(100) < 5) best = 4 - best;            // перепутал лево и право
   if (best) { (best == 1 ? io.p1 : io.p2) = true; busy = io.ms + 40; }
   (void)planned;
+}
+static Eyes<SnakeGame> eyes;
+static void bot(BotIo& io) {
+  SnakeGame& g = s_game;
+  if (human.on()) {                                          // яблоко на новом месте замечает не сразу
+    SnakeGame& seen = eyes.look(s_game, io.ms);
+    static SnakeGame mind;
+    mind = s_game;
+    mind.foodX = seen.foodX; mind.foodY = seen.foodY;
+    mind.starX = seen.starX; mind.starY = seen.starY;
+    plan(io, mind);
+    return;
+  }
+  plan(io, g);
 }
 static BotReg s_reg("snake2d", bot);

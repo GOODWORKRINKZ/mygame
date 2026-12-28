@@ -21,7 +21,7 @@ static void bot(BotIo& io) {
     for (int i = last[a] + 1; i < g.count; i++) {
       auto& n = g.items[i];
       if (n.lane == AUTO || (n.lane != BOTH && n.lane != a)) continue;
-      int jitter = (int)((1.0f - io.skill) * 170.0f * sinf(i * 12.9898f + a));
+      int jitter = human.on() ? -25 : (int)((1.0f - io.skill) * 170.0f * sinf(i * 12.9898f + a));
       if (t < (int32_t)n.at + jitter) break;
       last[a] = i;
       *b[a] = true;

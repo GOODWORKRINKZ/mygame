@@ -17,7 +17,8 @@ static void bot(BotIo& io) {
   if (busyG || busyB || io.ms < nextAt) return;
   if (g.ph != SimonGame::Ph::Input || g.waiting >= 0) return;
   int key = g.seq[g.typed];
-  if (random(10000) < (int)(g.len * (6 + 40 * (1 - io.skill)))) key = (key + 1) % 2;     // забыл
+  float skill = human.on() ? 1.0f - human.slip / 90.0f : io.skill;
+  if (random(10000) < (int)(g.len * (6 + 40 * (1 - skill)))) key = (key + 1) % 2;        // забыл
   if (key == 2) both.press(io, 70, 60);
   else if (key == 0) green.press(io, io.p1, 70, 60);
   else blue.press(io, io.p2, 70, 60);
