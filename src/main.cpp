@@ -52,6 +52,7 @@ static int      slideDx = 0;        // карточка меню въезжае�
 static const uint32_t SEATS_WAIT_MS = 4000;      // столько ждём второго
 static bool     seatReady[2] = {false, false};   // 0 зелёный, 1 синий
 static uint32_t seatAt = 0;                      // когда сел первый
+static uint32_t seatFrom = 0;                    // когда экран открылся
 static bool     seatAgain = false;               // после матча с консолью: сразу реванш
 
 // ---- защёлки фронтов между кадрами ----
@@ -370,7 +371,7 @@ static void enterSeats(int human) {
   state = AppState::Seats;
   seatAgain = human >= 0;
   for (int p = 0; p < 2; p++) seatReady[p] = p == human;
-  seatAt = millis();
+  seatAt = seatFrom = millis();
   fx.reset();
   if (!seatAgain) {
     out.silence();
@@ -548,8 +549,9 @@ static void updateSeats(const Inputs& in, Ctx& c) {
   Game* g = manager.now();
   const BtnState* b[2] = { &in.p1, &in.p2 };
   uint32_t now = millis();
+  bool deaf = seatAgain && now - seatFrom < 900;             // палец ещё долбит по инерции матча
   for (int p = 0; p < 2; p++) {
-    if (!b[p]->pressed) continue;
+    if (!b[p]->pressed || deaf) continue;
     if (seatReady[p]) seatAt = now - SEATS_WAIT_MS;          // нажал ещё раз — второго не ждём
     else {
       if (!seatReady[1 - p]) seatAt = now;
@@ -700,6 +702,7 @@ static void updateAttract(Ctx& c) {
     int n = manager.count(), idx = (int)((c.now / 8000 * 7 + page) % n);
     for (int k = 0; k < n; k++, idx = (idx + 1) % n)
       if (store.best(manager.at(idx)->id()) > 0) break;
+    if (manager.at(idx)->category() == Cat::System) idx = 0;
     Game* gm = manager.at(idx);
     int b = store.best(gm->id());
     c.dpy.text(0, 1, gm->name(), 2);
