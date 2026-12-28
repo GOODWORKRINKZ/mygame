@@ -1,300 +1,340 @@
 #include "games.h"
+#include "gfx.h"
 #include <math.h>
 
 // ============================================================
-//  SIEGE — осада (кооператив на двоих), на реальной геометрии
+//  ОСАДА — крепость на двоих (кооператив)
 // ============================================================
-//  База — сердцевина матрицы (2x2). Враги появляются у кнопок и
-//  ползут по рукавам к воротам: зелёный держит свой рукав, синий —
-//  свой, пушки стоят у ворот и стреляют наружу, по своему рукаву.
-//  Враг, дошедший до ворот, выходит на кольцо и идёт по нему вокруг
-//  базы; если за полный круг его не сняли — он бьёт базу. На кольце
-//  врага можно добить в упор, когда он проходит мимо твоих ворот:
-//  выстрел в этот момент не летит по рукаву, а бьёт его на месте.
-//  То есть враг, прорвавшийся у зелёного, через полкруга оказывается
-//  у ворот синего — и это общая проблема, а не чья-то. Жизни, счёт,
-//  волны и рекорд общие.
+//  База — сердцевина матрицы. Враги ползут от кнопок по рукавам к
+//  воротам: зелёный стережёт свой рукав, синий — свой. Прорвавшийся
+//  выходит на кольцо и идёт вокруг базы: прошёл круг — ударил. На
+//  кольце его добивает в упор тот, мимо чьих ворот он сейчас идёт, то
+//  есть чужая ошибка через полкруга становится твоей работой.
+//
+//  За каждые десять убитых копится ВОЛНА: база светится золотом —
+//  нажмите оба разом, и она сметёт кольцо и ошпарит рукава.
 
-static const char* KEY_BEST = "siege";
-static const float RING_LEN   = (float)RING.len;
-static const float GATE_REACH = 0.9f;     // "в упор": враг не дальше этого от ворот
+namespace {
 
-static inline const Path& armOf(int8_t side) { return (side < 0) ? ARM_P1 : ARM_P2; }
-static inline int gateOf(int8_t side)         { return (side < 0) ? RING_GATE_P1 : RING_GATE_P2; }
+const int      LIVES = 5, MAX_FOES = 10, MAX_BULLETS = 8;
+const int      PER_WAVE = 8, CHARGE_FULL = 10;
+const uint32_t COOLDOWN_MS = 200, CHORD_MS = 130;
+const float    RING_SPEED = 1.4f, REACH = 0.9f, BULLET_V = 22.0f;
 
-void SiegeGame::reset() {
-  for (auto& f : foes) f.active = false;
-  for (auto& s : shots) s.active = false;
-  lives = SIEGE_LIVES;
-  score = 0;
-  wave = 1;
-  kills = 0;
-  spawnIn = 1.2f;
-  cd[0] = cd[1] = 0;
-  hurtUntil = 0;
-  best = store.best(KEY_BEST);
-  newRecord = false;
-  over = false;
-  overUntil = 0;
-}
+const Note T_SIEGE[] = {
+  {147, 300}, {147, 150}, {147, 150}, {175, 300}, {165, 300}, {147, 300}, {147, 150}, {147, 150},
+  {196, 300}, {175, 300}, {220, 300}, {196, 300}, {175, 300}, {165, 300},
+};
+const MusicTrack MUSIC = makeTrack(T_SIEGE);
+const Note S_HIT[]  = { {180, 50} };
+const Note S_BOOM[] = { {100, 70}, {80, 90}, {55, 180} };
+const Note S_WAVE[] = { {294, 80}, {392, 80}, {587, 160} };
+const SfxOverride BANK_ITEMS[] = {
+  SFX_SLIDE(Shoot, 700, 250, 70), SFX_MEL(Hit, S_HIT), SFX_MEL(Explode, S_BOOM), SFX_MEL(LevelUp, S_WAVE),
+};
+const SfxBank BANK = makeBank(BANK_ITEMS);
 
-void SiegeGame::spawnFoe() {
-  int slot = -1;
-  for (int i = 0; i < SIEGE_MAX_ENEMY; i++)
-    if (!foes[i].active) { slot = i; break; }
-  if (slot < 0) return;
+const Path& armOf(int p) { return p == 0 ? ARM_P1 : ARM_P2; }
+int gateOf(int p) { return p == 0 ? RING_GATE_P1 : RING_GATE_P2; }
 
-  int roll = (int)random(100);
-  uint8_t kind = 0;
-  if (wave >= 4 && roll >= 95)     kind = 2;
-  else if (wave >= 2 && roll < 28) kind = 1;
-
-  Foe& f = foes[slot];
-  f.active = true;
-  f.kind = kind;
-  f.side = (random(2) == 0) ? -1 : 1;
-  f.pos = 0.0f;                       // у кнопки, ползёт к воротам (индекс растёт)
-  f.onRing = false;
-  f.ringPos = 0;
-  f.travel = 0;
-  f.dir = random(2) ? 1 : -1;         // в какую сторону пойдёт по кольцу
-  f.flashUntil = 0;
-
-  float base = 1.1f + wave * 0.11f;
-  if (base > 4.5f) base = 4.5f;
-  switch (kind) {
-    case 1:  f.hp = 3;                  base *= 0.7f;  break;
-    case 2:  f.hp = (int8_t)(7 + wave); base *= 0.45f; break;
-    default: f.hp = 1;                                 break;
-  }
-  f.vel = base;
-}
-
-void SiegeGame::killFoe(Foe& f, Ctx& c) {
-  f.active = false;
-  kills++;
-  score += (f.kind == 2) ? 100 : (f.kind == 1 ? 25 : 10);
-  if (f.onRing) c.fx.burst(f.ringPos, rgb(255, 140, 0), 8, 16.0f, &RING);
-  else          c.fx.burst(f.pos, rgb(255, 140, 0), 8, 16.0f, &armOf(f.side));
-  if (kills % SIEGE_KILLS_PER_WAVE == 0) {
-    wave++;
-    c.out.sfx(Sfx::LevelUp);
-    c.fx.flash(rgb(60, 60, 120), 220);
-  }
-}
-
-void SiegeGame::shoot(int p, Ctx& c) {
-  if (c.now < cd[p]) return;
-  int8_t side = (p == 0) ? -1 : 1;
-  cd[p] = c.now + SIEGE_COOLDOWN_MS;
-
-  // ---- враг в упор у моих ворот на кольце? бьём его на месте ----
-  int gate = gateOf(side);
-  Foe* near = nullptr;
-  float bestD = 99.0f;
-  for (auto& f : foes) {
-    if (!f.active || !f.onRing) continue;
-    float d = fabsf(RING.ahead((float)gate, f.ringPos));
-    if (d > RING_LEN / 2) d = RING_LEN - d;
-    if (d <= GATE_REACH && d < bestD) { bestD = d; near = &f; }
-  }
-  if (near) {
-    near->hp -= 2;                       // в упор бьём вдвое больнее
-    near->flashUntil = c.now + 120;
-    c.out.sfx(Sfx::Hit);
-    c.out.buzz(20);
-    c.fx.spark((float)gate, (float)near->dir * 8.0f, p == 0 ? COL_P1 : COL_P2, 0.25f, &RING);
-    if (near->hp <= 0) killFoe(*near, c);
-    return;
+class SiegeGame : public Game {
+public:
+  const char* name() const override { return "ОСАДА"; }
+  const char* id() const override { return "siege"; }
+  const uint16_t* icon() const override { return ICON_SIEGE; }
+  const char* hint() const override { return "ДЕРЖИТЕ ВОРОТА ВМЕСТЕ"; }
+  bool  coop() const override { return true; }
+  Color theme() const override { return rgb(255, 90, 40); }
+  bool  fullCanvas() const override { return true; }
+  const MusicTrack* music() const override { return &MUSIC; }
+  bool  musicLoops() const override { return true; }
+  const SfxBank* sounds() const override { return &BANK; }
+  RuleText rules() const override {
+    static const char* L[] = {
+      "ВМЕСТЕ ЗА ОДНУ БАЗУ",
+      "СТРЕЛЯЙ В СВОЙ РУКАВ",
+      "ВРАГА НА КОЛЬЦЕ БЕЙ",
+      "У СВОИХ ВОРОТ",
+      "ЦЕНТР ЗОЛОТОЙ -",
+      "ЖМИТЕ РАЗОМ: ВОЛНА!",
+      "5 УДАРОВ = КОНЕЦ",
+    };
+    return { L, (uint8_t)(sizeof(L) / sizeof(L[0])) };
   }
 
-  // ---- иначе обычный выстрел наружу по своему рукаву ----
-  for (auto& s : shots) {
-    if (s.active) continue;
-    s.active = true;
-    s.side = side;
-    s.pos = (float)(armOf(side).len - 1);      // от ворот к кнопке (индекс убывает)
-    c.out.sfx(Sfx::Shoot);
-    c.fx.jet(s.pos, -1, p == 0 ? COL_P1 : COL_P2, 2, 10.0f, &armOf(side));
-    return;
-  }
-}
-
-void SiegeGame::update(const Inputs& in, Ctx& c) {
-  // ---- экран проигрыша ----
-  if (over) {
-    if (c.now >= overUntil && (in.p1.pressed || in.p2.pressed)) { reset(); return; }
-    if (c.now >= overUntil + 6000) { reset(); return; }
-    Bg::confetti(c.leds, c.now, rgb(120, 30, 0), rgb(40, 10, 0));
-    char sub[22];
-    snprintf(sub, sizeof sub, "ВОЛНА %d  ОЧКИ %d", wave, score);
-    Ui::banner(c.dpy, "БАЗА ПАЛА", sub,
-               newRecord ? "НОВЫЙ РЕКОРД!" : "ЖМИ ДЛЯ ПОВТОРА");
-    return;
+  void reset() override {
+    run.begin(id());
+    for (auto& f : foes) f.on = false;
+    for (auto& b : bullets) b.on = false;
+    lives = LIVES;
+    wave = 1;
+    kills = charge = 0;
+    spawnIn = 1.2f;
+    cd[0] = cd[1] = hurtUntil = blastAt = waveAt = 0;
+    pressAt[0] = pressAt[1] = 0;
   }
 
-  if (in.p1.pressed) shoot(0, c);
-  if (in.p2.pressed) shoot(1, c);
-
-  // ---- спавн ----
-  spawnIn -= c.dt;
-  if (spawnIn <= 0) {
-    spawnFoe();
-    spawnIn = ((float)random(70, 150) / 100.0f) * (2.2f / (1.0f + wave * 0.14f));
-    if (spawnIn < 0.3f) spawnIn = 0.3f;
+  void update(const Inputs& in, Ctx& c) override {
+    if (run.over) {
+      char line[48];
+      snprintf(line, sizeof line, "ВОЛНА %d", wave);
+      if (run.result(in, c, "БАЗА ПАЛА", line, theme())) { reset(); playMusic(c); }
+      return;
+    }
+    const BtnState* btn[2] = { &in.p1, &in.p2 };
+    for (int p = 0; p < 2; p++) if (btn[p]->pressed) { pressAt[p] = c.now; shoot(p, c); }
+    if (charge >= CHARGE_FULL && pressAt[0] && pressAt[1]) {
+      uint32_t gap = pressAt[0] > pressAt[1] ? pressAt[0] - pressAt[1] : pressAt[1] - pressAt[0];
+      if (gap <= CHORD_MS) blast(c);
+    }
+    spawnIn -= c.dt;
+    if (spawnIn <= 0) {
+      spawn();
+      spawnIn = max(0.28f, random(70, 150) / 100.0f * (1.9f / (1.0f + wave * 0.20f)));
+    }
+    moveBullets(c);
+    moveFoes(c);
+    if (run.over) return;
+    render(c);
+    oled(c);
   }
 
-  // ---- снаряды: летят по рукаву наружу ----
-  for (auto& s : shots) {
-    if (!s.active) continue;
-    s.pos -= 22.0f * c.dt;
-    if (s.pos < -1.0f) { s.active = false; continue; }
-
+  // Консоль-напарник держит свой рукав и ворота, а волну жмёт сразу вслед
+  // за человеком.
+  bool cpu(int p, Ctx& c) override {
+    CpuMind& me = mind[p];
+    if (run.over) return false;
+    uint32_t mate = pressAt[1 - p];
+    if (charge >= CHARGE_FULL && mate && c.now - mate < CHORD_MS && c.now - pressAt[p] > CHORD_MS && !me.down) {
+      me.press(c.now, 60, 150);
+      return true;
+    }
+    if (me.busy(c.now)) return me.down;
     for (auto& f : foes) {
-      if (!f.active || f.onRing || f.side != s.side) continue;
-      float halfW = (f.kind == 2) ? 1.2f : 0.8f;
-      if (fabsf(f.pos - s.pos) > halfW) continue;
-
-      s.active = false;
-      f.hp--;
-      f.flashUntil = c.now + 120;
-      c.out.sfx(Sfx::Hit);
-      if (f.hp <= 0) killFoe(f, c);
+      if (!f.on || (f.ring ? gateDist(p, f) > REACH * 0.8f : f.side != p || f.pos < 0.6f)) continue;
+      me.press(c.now, 55, (uint32_t)random(170, 330));
       break;
+    }
+    return me.down;
+  }
+
+private:
+  struct Foe {
+    float pos, vel, ringPos, travel;
+    int8_t hp, side, dir;                                    // side: 0 зелёный рукав, 1 синий
+    uint8_t kind;                                            // 0 мелкий, 1 толстый, 2 босс
+    bool on, ring;
+    uint32_t flash;
+  };
+  struct Bullet { float pos; int8_t side; bool on; };
+
+  SoloRun  run;
+  Foe      foes[MAX_FOES];
+  Bullet   bullets[MAX_BULLETS];
+  int      lives = LIVES, wave = 1, kills = 0, charge = 0;
+  float    spawnIn = 1;
+  uint32_t cd[2] = {0, 0}, hurtUntil = 0, blastAt = 0, waveAt = 0, pressAt[2] = {0, 0};
+
+  void spawn() {
+    for (auto& f : foes) {
+      if (f.on) continue;
+      int roll = (int)random(100);
+      f = Foe();
+      f.on = true;
+      f.kind = wave >= 4 && roll >= 95 ? 2 : wave >= 2 && roll < 28 ? 1 : 0;
+      f.side = (int8_t)random(2);
+      f.dir = random(2) ? 1 : -1;
+      float v = min(5.5f, 1.2f + wave * 0.17f);
+      f.hp = (int8_t)(f.kind == 2 ? 7 + wave : f.kind == 1 ? 3 : 1);
+      f.vel = v * (f.kind == 2 ? 0.45f : f.kind == 1 ? 0.7f : 1.0f);
+      return;
     }
   }
 
-  // ---- враги ----
-  for (auto& f : foes) {
-    if (!f.active) continue;
+  void kill(Foe& f, Ctx& c) {
+    f.on = false;
+    kills++;
+    if (charge < CHARGE_FULL && ++charge == CHARGE_FULL) c.out.melody(S_WAVE, 3);
+    run.score += f.kind == 2 ? 100 : f.kind == 1 ? 25 : 10;
+    if (f.ring) c.fx.burst(f.ringPos, rgb(255, 140, 0), 8, 16.0f, &RING);
+    else        c.fx.burst(f.pos, rgb(255, 140, 0), 8, 16.0f, &armOf(f.side));
+    if (kills % PER_WAVE == 0) {
+      wave++;
+      waveAt = c.now;
+      c.out.sfx(Sfx::LevelUp);
+      c.fx.flash(rgb(60, 60, 120), 220);
+    }
+  }
 
-    if (!f.onRing) {
-      f.pos += f.vel * c.dt;
-      if (f.pos >= (float)(armOf(f.side).len - 1)) {
-        // дошёл до ворот — выходит на кольцо
-        f.onRing = true;
+  float gateDist(int p, const Foe& f) const {
+    float d = RING.ahead((float)gateOf(p), f.ringPos);
+    return d > RING.len / 2.0f ? RING.len - d : d;
+  }
+
+  void shoot(int p, Ctx& c) {
+    if (c.now < cd[p]) return;
+    cd[p] = c.now + COOLDOWN_MS;
+    for (auto& f : foes) {                                   // в упор у своих ворот
+      if (!f.on || !f.ring || gateDist(p, f) > REACH) continue;
+      f.hp = (int8_t)(f.hp - 2);
+      f.flash = c.now + 120;
+      c.out.sfx(Sfx::Hit);
+      c.out.buzz(20);
+      if (f.hp <= 0) kill(f, c);
+      return;
+    }
+    for (auto& b : bullets) {
+      if (b.on) continue;
+      b = { (float)(armOf(p).len - 1), (int8_t)p, true };
+      c.out.sfx(Sfx::Shoot);
+      return;
+    }
+  }
+
+  void blast(Ctx& c) {
+    charge = 0;
+    blastAt = c.now;
+    pressAt[0] = pressAt[1] = 0;
+    c.out.slide(1400, 90, 450);
+    c.out.buzz(280);
+    c.fx.flash(rgb(255, 210, 90), 350);
+    for (auto& f : foes) {
+      if (!f.on) continue;
+      f.hp = (int8_t)(f.hp - (f.ring ? 20 : 2));
+      f.flash = c.now + 200;
+      if (f.hp <= 0) kill(f, c);
+    }
+    charge = 0;
+  }
+
+  void moveBullets(Ctx& c) {
+    for (auto& b : bullets) {
+      if (!b.on) continue;
+      b.pos -= BULLET_V * c.dt;
+      if (b.pos < -1) { b.on = false; continue; }
+      for (auto& f : foes) {
+        if (!f.on || f.ring || f.side != b.side || fabsf(f.pos - b.pos) > (f.kind == 2 ? 1.2f : 0.8f)) continue;
+        b.on = false;
+        f.hp--;
+        f.flash = c.now + 120;
+        c.out.sfx(Sfx::Hit);
+        if (f.hp <= 0) kill(f, c);
+        break;
+      }
+    }
+  }
+
+  void moveFoes(Ctx& c) {
+    for (auto& f : foes) {
+      if (!f.on) continue;
+      if (!f.ring) {
+        f.pos += f.vel * c.dt;
+        if (f.pos < armOf(f.side).len - 1) continue;
+        f.ring = true;
         f.ringPos = (float)gateOf(f.side);
         f.travel = 0;
         c.out.tone(260, 60);
         c.out.buzz(20);
+        continue;
       }
-      continue;
-    }
-
-    float step = f.vel * SIEGE_RING_SPEED_MUL * c.dt;
-    f.ringPos = RING.wrap(f.ringPos + f.dir * step);
-    f.travel += step;
-    if (f.travel >= RING_LEN) {
-      // полный круг вокруг базы — удар
-      f.active = false;
+      float step = f.vel * RING_SPEED * c.dt;
+      f.ringPos = RING.wrap(f.ringPos + f.dir * step);
+      f.travel += step;
+      if (f.travel < RING.len) continue;
+      f.on = false;
       lives--;
       hurtUntil = c.now + 400;
       c.out.sfx(Sfx::Explode);
       c.out.buzzPattern(2, 90, 60);
-      c.fx.burst(f.ringPos, rgb(255, 0, 0), 10, 18.0f, &RING);
       c.fx.flash(rgb(120, 0, 0), 200);
+      if (lives <= 0) { run.finish(c); return; }
+    }
+  }
 
-      if (lives <= 0) {
-        over = true;
-        overUntil = c.now + 1200;
-        newRecord = store.submit(KEY_BEST, score);
-        best = store.best(KEY_BEST);
-        c.out.sfx(Sfx::GameOver);
-        return;
+  void render(Ctx& c) {
+    LedStrip& L = c.leds;
+    L.clear();
+    for (int i = 0; i < RING.len; i++) L.set(RING, i, rgb(4, 4, 8));
+    for (int p = 0; p < 2; p++) {
+      const Path& arm = armOf(p);
+      Color col = p == 0 ? COL_P1 : COL_P2;
+      for (int i = 0; i < arm.len; i++) L.set(arm, i, colScale(col, 10));
+      L.set(arm, arm.len - 1, colScale(col, (uint8_t)(c.now < cd[p] ? 60 : 180)));
+      for (auto& f : foes)                                   // "бей сейчас"
+        if (f.on && f.ring && gateDist(p, f) <= REACH) L.set(arm, arm.len - 1, ((c.now / 70) & 1) ? rgb(255, 255, 255) : colScale(col, 120));
+    }
+    Color base = charge >= CHARGE_FULL ? rgb(255, 190, 0) : rgb(180, 180, 255);
+    uint8_t bb = (uint8_t)(50 + lives * 170 / LIVES);
+    if (charge >= CHARGE_FULL) bb = (uint8_t)(110 + sin8((uint8_t)(c.now / 3)) / 2);
+    if (c.now < hurtUntil) { base = rgb(255, 40, 0); bb = ((c.now / 60) & 1) ? 255 : 80; }
+    L.fill(CORE, colScale(base, bb));
+    for (auto& f : foes) {
+      if (!f.on) continue;
+      Color cc = c.now < f.flash ? rgb(255, 255, 255) : f.kind == 1 ? rgb(190, 0, 255) : f.kind == 2 ? rgb(255, 120, 0) : rgb(255, 20, 20);
+      if (f.ring) {
+        L.addAA(RING, f.ringPos, colLerp(cc, rgb(255, 255, 255), (uint8_t)(f.travel / RING.len * 120)));
+        L.addAA(RING, f.ringPos - f.dir * 0.9f, colScale(cc, 70));
+      } else {
+        L.addAA(armOf(f.side), f.pos, cc);
+        if (f.kind == 2) L.addAA(armOf(f.side), f.pos - 1, colScale(cc, 150));
       }
     }
+    for (auto& b : bullets) if (b.on) L.addAA(armOf(b.side), b.pos, rgb(255, 240, 160));
   }
 
-  render(c);
-  oled(c);
-}
+  void oled(Ctx& c) {
+    if (!c.dpy.ready()) return;
+    Adafruit_SSD1306& g = c.dpy.gfx();
+    c.dpy.clear();
+    char s[48];
+    // ---- жёлтая полоса ----
+    for (int i = 0; i < LIVES; i++) Gfx::heart(g, 1 + i * 10, 0, i < lives);
+    Ui::bar(c.dpy, 0, 10, 50, 5, charge * 100 / CHARGE_FULL);
+    snprintf(s, sizeof s, "%d", run.score);
+    c.dpy.text(OLED_WIDTH - Display::textWidth(s, 2), 0, s, 2);
 
-void SiegeGame::render(Ctx& c) {
-  LedStrip& L = c.leds;
-  L.clear();
+    Gfx::board(g);
+    const int X = Gfx::BOARD_X, Y = Gfx::BOARD_Y;            // крепость с зубцами
+    int jolt = c.now < hurtUntil ? (int)random(-1, 2) : 0;
+    g.fillRect(X - 7 + jolt, Y - 5, 15, 12, SSD1306_WHITE);
+    for (int i = 0; i < 4; i++) g.fillRect(X - 7 + i * 4 + jolt, Y - 8, 3, 3, SSD1306_WHITE);
+    g.fillRect(X - 2 + jolt, Y + 1, 5, 6, SSD1306_BLACK);
+    if (charge >= CHARGE_FULL && ((c.now / 150) & 1)) g.drawCircle(X, Y, 12, SSD1306_WHITE);
 
-  // ---- рукава: тусклая земля своим цветом, пушка у ворот ----
-  for (int p = 0; p < 2; p++) {
-    const Path& arm = (p == 0) ? ARM_P1 : ARM_P2;
-    Color col = (p == 0) ? COL_P1 : COL_P2;
-    int8_t side = (p == 0) ? -1 : 1;
-    for (int i = 0; i < arm.len; i++) L.set(arm, i, colScale(col, 10));
-    L.set(arm, arm.len - 1, colScale(col, c.now < cd[p] ? 50 : 170));
-
-    // враг проходит мимо моих ворот — пушка и ворота вспыхивают белым: "бей сейчас"
-    bool reach = false;
+    float x, y;
+    for (int p = 0; p < 2; p++) {
+      Gfx::place(armOf(p), 7, x, y);
+      g.fillRect((int)x - 1, (int)y - 3, 3, 7, SSD1306_WHITE);              // ворота
+    }
     for (auto& f : foes) {
-      if (!f.active || !f.onRing) continue;
-      float d = RING.ahead((float)gateOf(side), f.ringPos);
-      if (d > RING_LEN / 2) d = RING_LEN - d;
-      if (d <= GATE_REACH) { reach = true; break; }
+      if (!f.on || (c.now < f.flash && ((c.now / 30) & 1))) continue;
+      if (f.ring) Gfx::place(RING, f.ringPos, x, y);
+      else        Gfx::place(armOf(f.side), f.pos, x, y);
+      int r = f.kind == 2 ? 5 : f.kind == 1 ? 3 : 2, ix = (int)x, iy = (int)y;
+      g.fillCircle(ix, iy, r + 1, SSD1306_BLACK);
+      g.fillCircle(ix, iy, r, SSD1306_WHITE);
+      if (r > 2) { g.drawPixel(ix - 1, iy - 1, SSD1306_BLACK); g.drawPixel(ix + 1, iy - 1, SSD1306_BLACK); }
+      if ((c.now / 160) & 1) { g.drawPixel(ix - r, iy + r + 1, SSD1306_WHITE); g.drawPixel(ix + r - 1, iy + r, SSD1306_WHITE); }
+      else                   { g.drawPixel(ix - r + 1, iy + r, SSD1306_WHITE); g.drawPixel(ix + r, iy + r + 1, SSD1306_WHITE); }
     }
-    if (reach) {
-      uint8_t b = ((c.now / 70) & 1) ? 255 : 90;
-      L.add(arm, arm.len - 1, colScale(rgb(255, 255, 255), b));
-      L.add(RING, gateOf(side), colScale(rgb(255, 255, 255), b / 2));
+    for (auto& b : bullets) {
+      if (!b.on) continue;
+      Gfx::place(armOf(b.side), b.pos, x, y);
+      g.drawFastHLine((int)x - 2, (int)y, 4, SSD1306_WHITE);
     }
-  }
-
-  // ---- кольцо: стена вокруг базы ----
-  for (int i = 0; i < RING.len; i++) L.add(RING, i, rgb(6, 6, 10));
-
-  // ---- база: сердцевина, яркость = жизни ----
-  uint8_t bb = (uint8_t)(50 + (lives * 200) / SIEGE_LIVES);
-  Color baseCol = rgb(180, 180, 255);
-  if (c.now < hurtUntil) { bb = ((c.now / 60) & 1) ? 255 : 80; baseCol = rgb(255, 40, 0); }
-  L.fill(CORE, colScale(baseCol, bb));
-
-  // ---- враги ----
-  for (auto& f : foes) {
-    if (!f.active) continue;
-    Color col;
-    switch (f.kind) {
-      case 1:  col = rgb(180, 0, 255); break;
-      case 2:  col = rgb(255, 120, 0); break;
-      default: col = rgb(255, 20, 20); break;
+    if (blastAt && c.now - blastAt < 450) {
+      int r = 10 + (int)(c.now - blastAt) / 8;
+      g.drawCircle(X, Y, r, SSD1306_WHITE);
+      g.drawCircle(X, Y, r + 2, SSD1306_WHITE);
     }
-    if (c.now < f.flashUntil) col = rgb(255, 255, 255);
-    if (f.onRing) {
-      // на кольце враг "горячеет" к концу круга — видно, что скоро ударит
-      float k = f.travel / RING_LEN;
-      Color hot = colLerp(col, rgb(255, 255, 255), (uint8_t)(k * 120));
-      L.addAA(RING, f.ringPos, hot);
-      L.addAA(RING, f.ringPos - f.dir * 0.8f, colScale(hot, 50));
-      if (f.kind == 2) L.addAA(RING, f.ringPos - f.dir * 1.0f, colScale(hot, 140));
-    } else {
-      const Path& arm = armOf(f.side);
-      L.addAA(arm, f.pos, col);
-      if (f.kind == 2) L.addAA(arm, f.pos - 1.0f, colScale(col, 140));
-    }
+    if (charge >= CHARGE_FULL) c.dpy.text(0, 55, "РАЗОМ!", 1);
+    snprintf(s, sizeof s, "ВОЛНА %d", wave);
+    if (!waveAt || c.now - waveAt > 1500 || ((c.now / 120) & 1)) c.dpy.text(OLED_WIDTH - Display::textWidth(s, 1), 18, s, 1);
+    c.dpy.flush();
   }
+};
 
-  // ---- снаряды ----
-  for (auto& s : shots) {
-    if (!s.active) continue;
-    L.addAA(armOf(s.side), s.pos, rgb(255, 240, 160));
-  }
-}
+SiegeGame s_game;
+}  // namespace
 
-void SiegeGame::oled(Ctx& c) {
-  int nLeft = 0, nRight = 0, nRing = 0;
-  for (auto& f : foes) {
-    if (!f.active) continue;
-    if (f.onRing) nRing++;
-    else if (f.side < 0) nLeft++;
-    else nRight++;
-  }
-
-  char b1[6], b2[6], right[8], foot[26];
-  snprintf(b1, sizeof b1, "%d", nLeft);
-  snprintf(b2, sizeof b2, "%d", nRight);
-  snprintf(right, sizeof right, "В%d", wave);
-  if (nRing) snprintf(foot, sizeof foot, "НА КОЛЬЦЕ %d  БАЗА %d", nRing, lives);
-  else       snprintf(foot, sizeof foot, "ОЧКИ %d  БАЗА %d", score, lives);
-
-  Panel l, r;
-  l.name = "СИНИЙ";   l.big = b2; l.sub = "МОЙ РУКАВ"; l.active = (c.now < cd[1]);
-  r.name = "ЗЕЛЕНЫЙ"; r.big = b1; r.sub = "МОЙ РУКАВ"; r.active = (c.now < cd[0]);
-
-  Ui::split(c.dpy, name(), right, l, r, foot);
-}
+Game* gameSiege() { return &s_game; }

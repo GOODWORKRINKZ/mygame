@@ -3,52 +3,73 @@
 // ============================================================
 //  GameManager — список игр и переключение между ними
 // ============================================================
+//  Порядок здесь — порядок в меню. Разделы идут подряд: двое, один,
+//  вместе, служебное. Лучшее — первым.
 
 GameManager::GameManager() {
-  _games[0] = &_tug;
-  _games[1] = &_shooter;
-  _games[2] = &_pong;
-  _games[3] = &_pong2d;
-  _games[4] = &_race;
-  _games[5] = &_duel;
-  _games[6] = &_sprint;
-  _games[7] = &_bomb;
-  _games[8] = &_orbit;
-  _games[9] = &_sniper;
-  _games[10] = &_catch;
-  _games[11] = &_colors;
-  _games[12] = &_dino;
-  _games[13] = &_maze;
-  _games[14] = &_tunnel;
-  _games[15] = &_doom;
-  _games[16] = &_simon;
-  _games[17] = &_runner;
-  _games[18] = &_defender;
-  _games[19] = &_traffic;
-  _games[20] = &_fight;
-  _games[21] = &_greed;
-  _games[22] = &_chase;
-  _games[23] = &_hunt;
-  _games[24] = &_tower;
-  _games[25] = &_snake;
-  _games[26] = &_rhythm;
-  _games[27] = &_sync;
-  _games[28] = &_siege;
-
-  for (int i = 0; i < COUNT; i++) {
-    _names[i] = _games[i]->name();
-    // 3 — служебное значение "кооператив", меню рисует его как "КО"
-    _players[i] = _games[i]->coop() ? 3 : _games[i]->players();
-  }
+  // ---- двое ----
+  add(gameMix());
+  add(gameTron());
+  add(gameFight());
+  add(gameSumo());
+  add(gameTanks());
+  add(gamePong());
+  add(gameOrbit());
+  add(gameRace());
+  add(gameTug());
+  add(gameDuel());
+  add(gameShooter());
+  // ---- один ----
+  add(gameRally());
+  add(gameDoom());
+  add(gameHexagon());
+  add(gameSpace());
+  add(gameSnake());
+  add(gameTower());
+  add(gameRhythm());
+  add(gameDino());
+  add(gameBird());
+  add(game2048());
+  add(gameBlocks());
+  add(gameMaze());
+  add(gameColors());
+  add(gameSimon());
+  // ---- вместе ----
+  add(gameLander());
+  add(gameSiege());
+  add(gameSync());
+  // ---- служебное ----
+  add(gameSettings());
 }
 
 void GameManager::select(int i) {
-  if (i < 0) i = COUNT - 1;
-  if (i >= COUNT) i = 0;
+  if (i < 0) i = _n - 1;
+  if (i >= _n) i = 0;
   _cur = i;
 }
 
-void GameManager::next() { select(_cur + 1); }
-void GameManager::prev() { select(_cur - 1); }
+void GameManager::nextCategory() {
+  Cat was = now()->category();
+  for (int k = 0; k < _n; k++) {
+    select(_cur + 1);
+    if (now()->category() != was) return;
+  }
+}
 
-void GameManager::resetCurrent() { now()->reset(); }
+bool GameManager::selectById(const char* id) {
+  for (int i = 0; i < _n; i++)
+    if (strcmp(_games[i]->id(), id) == 0) { _cur = i; return true; }
+  return false;
+}
+
+int GameManager::indexInCategory() const {
+  int k = 0;
+  for (int i = 0; i < _cur; i++) if (_games[i]->category() == now()->category()) k++;
+  return k;
+}
+
+int GameManager::countInCategory() const {
+  int k = 0;
+  for (int i = 0; i < _n; i++) if (_games[i]->category() == now()->category()) k++;
+  return k;
+}

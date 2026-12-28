@@ -3,3 +3,8 @@
 .vscode/c_cpp_properties.json
 .vscode/launch.json
 .vscode/ipch
+
+# сборка симулятора, кэш Python, резервные копии FreeCAD
+tools/sim/build/
+__pycache__/
+*.FCBak

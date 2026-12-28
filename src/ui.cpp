@@ -1,4 +1,5 @@
 #include "ui.h"
+#include "gfx.h"
 
 namespace Ui {
 
@@ -46,11 +47,6 @@ void footer(Display& d, const char* text) {
   // Без линии-разделителя: она бы съела пиксели у подвала.
   // Достаточно того, что bar/dots выше уже рисуют границу.
   if (text && text[0]) d.textCentered(Y_FOOT, text, 1);
-}
-
-void divider(Display& d) {
-  // только в синей зоне, чтобы не пересекать мёртвую полосу y=16..17
-  d.gfx().drawFastVLine(SPLIT_X, DIV_Y0, DIV_Y1 - DIV_Y0 + 1, SSD1306_WHITE);
 }
 
 void bar(Display& d, int x, int y, int w, int h, int pct) {
@@ -134,6 +130,7 @@ static void drawPanelRot(Display& d, uint8_t rot, const Panel& p) {
 
 void split(Display& d, const char* title, const char* right,
            const Panel& left, const Panel& rightPanel, const char* foot) {
+  if (!d.ready()) return;
   d.clear();
 
   // общая жёлтая шапка: строка игры и строка события
@@ -153,74 +150,133 @@ void split(Display& d, const char* title, const char* right,
   d.flush();
 }
 
-void solo(Display& d, const char* title, const char* right,
-          const char* big, const char* line1, const char* line2, const char* foot) {
-  d.clear();
-  header(d, title, right);
-  // size=3 (21px) идёт в верхнюю часть синей зоны (y=18..38),
-  // size=2 (14px) занимает y=24..37, помещается под sub.
-  uint8_t size = (Display::textWidth(big, 3) <= OLED_WIDTH - 4) ? 3 : 2;
-  d.textCentered(size == 3 ? 18 : Y_BIG, big, size);
-  if (line1 && line1[0]) d.textCentered(Y_SUB, line1, 1);
-  if (line2 && line2[0]) d.textCentered(Y_FOOT, line2, 1);
-  footer(d, foot);
-  d.flush();
+// Сколько видимых символов в UTF-8 строке.
+static int glyphs(const char* s) {
+  int n = 0;
+  for (; *s; s++) if ((*s & 0xC0) != 0x80) n++;
+  return n;
 }
 
-void banner(Display& d, const char* big, const char* sub, const char* foot) {
-  d.clear();
-  // рамка (только в синей зоне, чтобы не упираться в мёртвую полосу)
-  d.gfx().drawRect(0, 18, OLED_WIDTH, 46, SSD1306_WHITE);
-  d.gfx().drawRect(2, 20, OLED_WIDTH - 4, 42, SSD1306_WHITE);
-  uint8_t size = (Display::textWidth(big, 3) <= OLED_WIDTH - 10) ? 3 : 2;
-  d.textCentered(size == 3 ? 18 : Y_BIG, big, size);
-  if (sub && sub[0]) d.textCentered(Y_SUB, sub, 1);
-  if (foot && foot[0]) d.textCentered(Y_FOOT, foot, 1);
-  d.flush();
-}
-
-void menuFrame(Display& d, const char* title, const char* const* items,
-               const uint8_t* playerCounts, int count, int sel, const char* foot) {
-  d.clear();
-  char right[10];
-  snprintf(right, sizeof right, "%d/%d", sel + 1, count);
-  header(d, title, right);
-
-  // окно на 4 строки, выбранный пункт держим внутри.
-  // строки начинаем с y=18 в синей зоне, шаг 9 (size=1 глиф=7 + 2 зазор)
-  // → 18, 27, 36, 45 — все до линии подвала Y_RULE_BOT=54.
-  const int rows = 4;
-  const int ROW_Y0 = 18;
-  const int ROW_DY = 9;
-  int top = sel - rows / 2;
-  if (top > count - rows) top = count - rows;
-  if (top < 0) top = 0;
-
-  for (int r = 0; r < rows && (top + r) < count; r++) {
-    int idx = top + r;
-    int y = ROW_Y0 + r * ROW_DY;
-    bool cur = (idx == sel);
-    // плашка выбранной строки строго в синей зоне (y=18..56).
-    // текст size=1 глиф y+0..y+6, descender y+7; плашка = 8px начиная с y.
-    if (cur) d.gfx().fillRect(0, y, OLED_WIDTH, 8, SSD1306_WHITE);
-    d.gfx().setTextColor(cur ? SSD1306_BLACK : SSD1306_WHITE);
-
-    char tag[6];
-    uint8_t pc = playerCounts ? playerCounts[idx] : 2;
-    if (pc == 3) snprintf(tag, sizeof tag, "КО");     // кооператив
-    else         snprintf(tag, sizeof tag, "%dИ", pc);
-    d.text(2, y, cur ? ">" : " ", 1);
-    d.text(10, y, items[idx], 1);
-    d.text(OLED_WIDTH - 14, y, tag, 1);
+// Текст с переносом по словам в колонке шириной cols символов.
+static int wrapText(Display& d, int x, int y, int cols, int maxLines, const char* s) {
+  char line[48];
+  int used = 0, len = 0, lines = 0;
+  line[0] = 0;
+  while (*s && lines < maxLines) {
+    const char* e = s;
+    while (*e && *e != ' ') e++;
+    char word[48];
+    size_t wl = (size_t)(e - s);
+    if (wl > sizeof word - 1) wl = sizeof word - 1;
+    memcpy(word, s, wl);
+    word[wl] = 0;
+    int wg = glyphs(word);
+    if (used && used + 1 + wg > cols) {
+      d.text(x, y + lines * 9, line, 1);
+      lines++;
+      used = len = 0;
+      line[0] = 0;
+      if (lines >= maxLines) break;
+    }
+    if (used) { line[len++] = ' '; used++; }
+    memcpy(line + len, word, wl + 1);
+    len += (int)wl;
+    used += wg;
+    s = e;
+    while (*s == ' ') s++;
   }
-  d.gfx().setTextColor(SSD1306_WHITE);
+  if (used && lines < maxLines) { d.text(x, y + lines * 9, line, 1); lines++; }
+  return lines;
+}
 
-  footer(d, foot);
+void card(Display& d, const Card& c, int dx, uint32_t now) {
+  if (!d.ready()) return;
+  d.clear();
+  Adafruit_SSD1306& g = d.gfx();
+
+  // ---- жёлтая зона: имя крупно, справа раздел и номер ----
+  d.text(dx, 1, c.name, 2);
+  char pos[10];
+  snprintf(pos, sizeof pos, "%d/%d", c.index + 1, c.count);
+  d.text(OLED_WIDTH - Display::textWidth(c.cat, 1), 0, c.cat, 1);
+  d.text(OLED_WIDTH - Display::textWidth(pos, 1), 8, pos, 1);
+
+  // ---- синяя зона: значок 32x32, рядом что делать и рекорд ----
+  if (c.icon) Gfx::sprite16(g, c.icon, 2 + dx, 19 + (int)((now / 500) & 1), 2);
+  int n = wrapText(d, 40 + dx, 19, 14, 3, c.hint);
+  if (c.stat && c.stat[0]) d.text(40 + dx, 19 + (n < 3 ? 3 : n) * 9, c.stat, 1);
+
+  // ---- подвал: стрелки у своих кнопок ----
+  g.fillTriangle(0, 60, 4, 57, 4, 63, SSD1306_WHITE);
+  g.fillTriangle(127, 60, 123, 57, 123, 63, SSD1306_WHITE);
+  d.textCentered(57, "МЕНЮ = ИГРАТЬ", 1);
   d.flush();
+}
+
+void pause(Display& d, const char* name) {
+  if (!d.ready()) return;
+  Adafruit_SSD1306& g = d.gfx();
+  // сцена игры остаётся под окном — видно, где остановились
+  g.fillRect(6, 17, 116, 47, SSD1306_BLACK);
+  g.drawRect(6, 17, 116, 47, SSD1306_WHITE);
+  d.textCenteredIn(6, 121, 20, "ПАУЗА", 2);
+  d.textCenteredIn(6, 121, 37, "ЗЕЛЕНАЯ = ДАЛЬШЕ", 1);
+  d.textCenteredIn(6, 121, 46, "СИНЯЯ = ЗАНОВО", 1);
+  d.textCenteredIn(6, 121, 55, "МЕНЮ = ВЫХОД", 1);
+  (void)name;
+  d.flush();
+}
+
+void seats(Display& d, const Seats& s, uint32_t now) {
+  if (!d.ready()) return;
+  Adafruit_SSD1306& g = d.gfx();
+  d.clear();
+  d.textCentered(1, s.title, 2);
+  bool one = s.ready[0] != s.ready[1];
+  for (int p = 0; p < 2; p++) {
+    int x = p == 1 ? 1 : 66, w = 61;
+    bool cpu = one && !s.ready[p];
+    if (s.ready[p]) g.fillRoundRect(x, 18, w, 28, 4, SSD1306_WHITE);
+    else            g.drawRoundRect(x, 18, w, 28, 4, SSD1306_WHITE);
+    g.setTextColor(s.ready[p] ? SSD1306_BLACK : SSD1306_WHITE);
+    d.textCenteredIn(x, x + w - 1, 22, p == 1 ? "СИНИЙ" : "ЗЕЛЕНЫЙ", 1);
+    char text[24];
+    if (s.ready[p])                snprintf(text, sizeof text, "ГОТОВ");
+    else if (cpu && s.again)       snprintf(text, sizeof text, "УРОВЕНЬ %d", s.cpuLevel);
+    else if ((now / 350) % 3 == 0) text[0] = 0;
+    else                           snprintf(text, sizeof text, "ЖМИ!");
+    d.textCenteredIn(x, x + w - 1, 33, text, 1);
+    g.setTextColor(SSD1306_WHITE);
+  }
+  if (!one) {
+    d.textCentered(48, "ОДИН? ЖМИ СВОЮ:", 1);
+    d.textCentered(57, s.coop ? "ПОМОЖЕТ КОНСОЛЬ" : "СЫГРАЕТ КОНСОЛЬ", 1);
+  } else {
+    char text[48];
+    snprintf(text, sizeof text, "КОНСОЛЬ, УРОВЕНЬ %d", s.cpuLevel);
+    d.textCentered(48, s.coop ? "КОНСОЛЬ - НАПАРНИК" : text, 1);
+    bar(d, 14, 58, 100, 5, 100 - s.wait);
+  }
+  d.flush();
+}
+
+void logo(Display& d, int phase) {
+  d.clear();
+  // буквы въезжают с двух сторон и встречаются в центре
+  int off = (12 - phase) * 9;
+  if (off < 0) off = 0;
+  d.text(10 - off, 26, "АРК", 3);
+  d.text(64 + off, 26, "АДА", 3);
+  if (phase >= 12) {
+    d.textCentered(4, "LED ARCADE", 1);
+    d.textCentered(54, "32 ПИКСЕЛЯ ВЕСЕЛЬЯ", 1);
+  }
+  d.flushNow();
 }
 
 void rulesFrame(Display& d, const char* title, const char* right,
                  const char* const* lines, uint8_t count, const char* foot) {
+  if (!d.ready()) return;
   d.clear();
   header(d, title, right);
 
@@ -233,30 +289,6 @@ void rulesFrame(Display& d, const char* title, const char* right,
 
   footer(d, foot);
   d.flush();
-}
-
-void bootFrame(Display& d, uint8_t phase, uint8_t progress) {
-  d.clear();
-  if (phase == 0) {
-    // заголовок в жёлтой зоне (size=1 глиф y=1..7, помещается)
-    d.textCentered(1, "ДОБРО ПОЖАЛОВАТЬ", 1);
-    d.textCentered(Y_BIG, "АРКАДА", 2);
-    bar(d, 14, Y_BAR, OLED_WIDTH - 28, 6, progress);
-  } else if (phase == 1) {
-    d.textCentered(Y_BIG, "ГОТОВ", 2);
-    d.textCentered(Y_SUB, "32 ПИКСЕЛЯ ВЕСЕЛЬЯ", 1);
-    // точки по самому низу (r=2), центр y=Y_FOOT+3 → y=Y_FOOT+1..Y_FOOT+5
-    for (uint8_t i = 0; i < 8; i++)
-      d.gfx().fillCircle(8 + i * 16, Y_FOOT + 3, 2, SSD1306_WHITE);
-  } else {
-    // заголовок в жёлтой зоне, всё остальное — в синей
-    d.textCentered(1, "УПРАВЛЕНИЕ", 1);
-    d.gfx().drawFastHLine(0, Y_RULE_TOP, OLED_WIDTH, SSD1306_WHITE);
-    d.textCentered(Y_NAME, "ЗЕЛ=ВНИЗ", 1);
-    d.textCentered(Y_BIG,  "СИН=ВВЕРХ", 2);
-    d.textCentered(Y_FOOT, "МЕНЮ=ВЫБОР  УДЕРЖ=ТЕСТ", 1);
-  }
-  d.flushNow();
 }
 
 }  // namespace Ui

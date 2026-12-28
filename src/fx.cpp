@@ -1,4 +1,5 @@
 #include "fx.h"
+#include "game.h"
 #include <math.h>
 
 // ============================================================
@@ -50,7 +51,7 @@ void Fx::jet(float pos, int dir, Color c, uint8_t n, float speed, const Path* pa
 
 void Fx::flash(Color c, uint16_t durMs) {
   _flashColor = c;
-  _flashStart = millis();
+  _flashStart = gameMillis();
   _flashDur = durMs;
 }
 
@@ -59,7 +60,7 @@ void Fx::shock(float pos, Color c, float speed, uint16_t durMs) {
   _shockPos = pos;
   _shockR = 0;
   _shockSpeed = speed;
-  _shockStart = millis();
+  _shockStart = gameMillis();
   _shockDur = durMs;
 }
 
@@ -83,7 +84,7 @@ void Fx::update(float dt) {
 }
 
 void Fx::draw(LedStrip& leds) {
-  uint32_t now = millis();
+  uint32_t now = gameMillis();
 
   for (int i = 0; i < MAX_PARTICLES; i++) {
     Particle& p = _p[i];
