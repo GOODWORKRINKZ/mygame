@@ -1,6 +1,6 @@
 """Сколько миллисекунд стоит кадр на ESP32-C3 — без платы.
 
-    python tools/sim/rv32/frametime.py [игра ...] [--sec 32] [--bot random]
+    python tools/sim/rv32/frametime.py [игра ...] [--sec 32] [--bot random] [--cpu 9]
 
 Собирает ту же прошивку под RV32IMC с программной плавающей точкой (как у
 C3) и гоняет её в эмуляторе с моделью тактов, см. rv32emu.cpp. Печатает то
@@ -80,6 +80,7 @@ def main():
     parser.add_argument("games", nargs="*")
     parser.add_argument("--sec", type=int, default=32)
     parser.add_argument("--bot", default="random", help="smart считает свои ходы тоже за счёт кадра")
+    parser.add_argument("--cpu", help="уровень соперника-консоли в играх на двоих: его мысли — часть кадра")
     options = parser.parse_args()
     emulator, binary = build()
 
@@ -89,7 +90,10 @@ def main():
 
     def measure(name):
         result = subprocess.run(
-            [emulator, binary, "run", name, "--sec", str(options.sec), "--bot", options.bot, "--log"],
+            [
+                emulator, binary, "run", name, "--sec", str(options.sec), "--bot", options.bot, "--log",
+                *(["--cpu", options.cpu] if options.cpu else []),
+            ],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
         beats = re.findall(r"frame avg=(\d+) max=(\d+) us, (\d+) fps", result.stderr)

@@ -20,6 +20,7 @@ GameManager::GameManager() {
   add(gameDuel());
   add(gameShooter());
   // ---- один ----
+  add(gameRally());
   add(gameDoom());
   add(gameHexagon());
   add(gameSpace());

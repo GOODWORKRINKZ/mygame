@@ -19,7 +19,7 @@
 //              следующий раздел, MENU — играть, удержание MENU — правила.
 //    Help    — "как играть". Само показывается только перед первым запуском.
 //    Seats   — "кто играет?" перед игрой на двоих: каждый жмёт свою кнопку,
-//              за того, кто не нажал, играет консоль.
+//              за того, кто не нажал, играет консоль — соперник или напарник.
 //    Play    — идёт игра. MENU — пауза.
 //    Pause   — сцена замерла. Зелёная — дальше, синяя — заново, MENU — выход.
 //    Attract — витрина в простое: рекорды и игры, в которые консоль играет
@@ -380,10 +380,12 @@ static void enterSeats(int human) {
   if (!seatAgain) lastInput = millis();                      // брошенная консоль сама с собой не играет
 }
 
+static bool forTwo(const Game* g) { return g->category() == Cat::Versus || g->category() == Cat::Coop; }
+
 // MENU на карточке: в игру на двоих — через «кто играет?».
 static void startGame() {
   rival.off();
-  if (manager.now()->category() == Cat::Versus) enterSeats(-1);
+  if (forTwo(manager.now())) enterSeats(-1);
   else enterPlay();
 }
 
@@ -585,6 +587,7 @@ static void updateSeats(const Inputs& in, Ctx& c) {
   s.cpuLevel = saved ? saved : 2;
   s.wait = one ? min(100, (int)(wait * 100)) : -1;
   s.again = seatAgain;
+  s.coop = g->coop();
   Ui::seats(c.dpy, s, c.now);
 }
 
@@ -617,7 +620,7 @@ static void updateAttract(Ctx& c) {
   if (idle <= IDLE_DIM_MS && turn >= LOGO_MS) {
     if (!demo) {
       static Game* shown = nullptr;                          // два раза подряд одну не показываем
-      do demo = manager.at((int)random(manager.count())); while (demo->category() != Cat::Versus || demo == shown);
+      do demo = manager.at((int)random(manager.count())); while (!forTwo(demo) || demo == shown);
       shown = demo;
       rival.show(*demo);
       fx.reset();
@@ -776,7 +779,7 @@ void loop() {
 
     case AppState::Seats:
       if (menuShort || menuLong) { out.sfx(Sfx::Back); enterMenu(); break; }
-      if (real - lastInput > IDLE_ATTRACT_MS) { enterMenu(); lastInput = real - IDLE_ATTRACT_MS; break; }
+      if (real - lastInput > (seatAgain ? IDLE_PLAY_MS : IDLE_ATTRACT_MS)) { enterMenu(); break; }
       updateSeats(in, c);
       break;
 

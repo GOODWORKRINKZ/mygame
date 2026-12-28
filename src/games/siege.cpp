@@ -99,6 +99,25 @@ public:
     oled(c);
   }
 
+  // Консоль-напарник держит свой рукав и ворота, а волну жмёт сразу вслед
+  // за человеком.
+  bool cpu(int p, Ctx& c) override {
+    CpuMind& me = mind[p];
+    if (run.over) return false;
+    uint32_t mate = pressAt[1 - p];
+    if (charge >= CHARGE_FULL && mate && c.now - mate < CHORD_MS && c.now - pressAt[p] > CHORD_MS && !me.down) {
+      me.press(c.now, 60, 150);
+      return true;
+    }
+    if (me.busy(c.now)) return me.down;
+    for (auto& f : foes) {
+      if (!f.on || (f.ring ? gateDist(p, f) > REACH * 0.8f : f.side != p || f.pos < 0.6f)) continue;
+      me.press(c.now, 55, (uint32_t)random(170, 330));
+      break;
+    }
+    return me.down;
+  }
+
 private:
   struct Foe {
     float pos, vel, ringPos, travel;

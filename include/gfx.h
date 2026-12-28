@@ -20,6 +20,7 @@ void sprite16(Adafruit_GFX& g, const uint16_t* rows, int x, int y, int scale = 1
 // Вертикальный отрезок x, y0..y1 со штриховкой level 0..16 (0 — чёрный,
 // 16 — сплошной). Упорядоченный растр 4x4, пишет прямо в буфер.
 void vspan(uint8_t* buf, int x, int y0, int y1, int level);
+void hspan(uint8_t* buf, int y, int x0, int x1, int level);      // то же строкой: дороги, земля
 void pixel(uint8_t* buf, int x, int y);          // один белый пиксель, с отсечением
 void rectDither(uint8_t* buf, int x, int y, int w, int h, int level);
 

@@ -59,6 +59,7 @@ struct Seats {
   int  cpuLevel = 1;                 // уровень консоли, если играть с ней
   int  wait = -1;                    // 0..100 — сколько ещё ждём второго, -1 — никого нет
   bool again = false;                // только что сыграли с консолью
+  bool coop = false;                 // консоль — напарник, а не соперник
 };
 void seats(Display& d, const Seats& s, uint32_t now);
 

@@ -9,6 +9,7 @@
 //
 // --cpu N — играет один зелёный, за синего консоль уровня N (0 — уровень
 // меняется сам, как на настоящей консоли). После матчей печатает, кто взял.
+// В играх «вместе» консоль — напарник, и N ничего не меняет.
 //
 // Формат записи: заголовок "ARC1", дальше кадры по 1132 байта:
 //   u32 время мс | 32x3 лента (после гаммы и ограничителя) | 1024 OLED |
@@ -261,7 +262,7 @@ int main(int argc, char** argv) {
     if (s_cpu > 0) store.put((std::string("c_") + g->id()).c_str(), s_cpu);
     tapMenu();                                  // меню -> правила
     tapMenu();                                  // правила -> игра
-    if (g->category() == Cat::Versus) takeSeats(s_cpu >= 0);
+    if (g->category() == Cat::Versus || g->coop()) takeSeats(s_cpu >= 0);
     if (bot == "random") s_bot = botRandom;
     else if (bot == "mash") s_bot = botMash;
     else if (bot == "none") s_bot = botNone;

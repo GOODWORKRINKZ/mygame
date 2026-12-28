@@ -250,11 +250,11 @@ void seats(Display& d, const Seats& s, uint32_t now) {
   }
   if (!one) {
     d.textCentered(48, "ОДИН? ЖМИ СВОЮ:", 1);
-    d.textCentered(57, "СЫГРАЕТ КОНСОЛЬ", 1);
+    d.textCentered(57, s.coop ? "ПОМОЖЕТ КОНСОЛЬ" : "СЫГРАЕТ КОНСОЛЬ", 1);
   } else {
     char text[48];
     snprintf(text, sizeof text, "КОНСОЛЬ, УРОВЕНЬ %d", s.cpuLevel);
-    d.textCentered(48, text, 1);
+    d.textCentered(48, s.coop ? "КОНСОЛЬ - НАПАРНИК" : text, 1);
     bar(d, 14, 58, 100, 5, 100 - s.wait);
   }
   d.flush();

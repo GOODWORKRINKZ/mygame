@@ -49,7 +49,7 @@ void Rival::against(Game& g, int human) {
   _side = 1 - human;
   demo = false;
   int saved = levelOf(_id);
-  level = saved ? constrain(saved, 1, LEVELS) : 2;
+  level = g.coop() ? 7 : saved ? constrain(saved, 1, LEVELS) : 2;      // напарник всегда толковый
   sit(g);
 }
 
@@ -278,7 +278,7 @@ void SoloRun::finish(Ctx& c) {
   if (over) return;
   over = true;
   overAt = c.now;
-  record = store.submit(key, score);
+  record = !rival.demo && store.submit(key, score);
   if (record) best = score;
   c.out.musicStop();
   c.out.sfx(record ? Sfx::Fanfare : Sfx::GameOver);

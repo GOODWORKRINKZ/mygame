@@ -81,6 +81,16 @@ public:
     oled(c);
   }
 
+  // Консоль-напарник жмёт в срок, но с человеческим разбросом.
+  bool cpu(int p, Ctx& c) override {
+    CpuMind& me = mind[p];
+    if (me.busy(c.now)) return me.down;
+    if (run.over || ph != Ph::Fly || fired[p]) return false;
+    if (me.seen != meetAt) { me.seen = meetAt; me.planAt = meetAt - 8 + (int)gauss(17); }
+    if (c.now >= me.planAt) me.press(c.now, 70, 150);
+    return me.down;
+  }
+
 private:
   enum class Ph : uint8_t { Ready, Fly, Judge };
   SoloRun  run;

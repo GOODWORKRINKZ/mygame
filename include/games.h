@@ -25,6 +25,7 @@ Game* gameTug();        // КАНАТ — перетягивание всей л
 Game* gameDuel();       // ДУЭЛЬ — на реакцию
 Game* gameShooter();    // СТРЕЛОК — пушки по ленте
 // ---- один ----
+Game* gameRally();      // РАЛЛИ — гонка из-за машины
 Game* gameHexagon();    // ГЕКСАГОН — проскочи в щель
 Game* gameDoom();       // ДУМ — от первого лица
 Game* gameSpace();      // КОСМОС — захватчики

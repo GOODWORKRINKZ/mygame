@@ -252,7 +252,7 @@ private:
     for (int i = 0; i < RING.len; i++) {
       Color cc = rgb(3, 3, 4);
       if (near && (near->mask >> sector(ringAng[i] - rot) & 1)) {
-        float k = 1.0f - (near->r - R_ME) / (R_FAR - R_ME);
+        float k = min(1.0f, 1.0f - (near->r - R_ME) / (R_FAR - R_ME));
         cc = colHsv(hue, 255, (uint8_t)(20 + 200 * k * k));
       }
       L.set(RING, i, cc);

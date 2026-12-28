@@ -82,6 +82,25 @@ public:
     oled(c);
   }
 
+  // Консоль-напарник: прикидывает, какие двигатели нужны кораблю прямо
+  // сейчас, и жмёт только свой. Второй — забота человека.
+  bool cpu(int p, Ctx& c) override {
+    CpuMind& me = mind[p];
+    if (run.over) return false;
+    if (ph == Ph::Landed) return pads[at].done;              // пора взлетать, но одной тяги мало
+    const Pad* pad = ph == Ph::Fly ? target() : nullptr;
+    if (!pad) return false;
+    if (!me.think(c.now, 80)) return me.down;
+    float dx = padX(*pad) - x, top = 99;
+    for (float px = x; fabsf(px - padX(*pad)) > 2; px += dx > 0 ? 2 : -2) top = min(top, terrain(px));      // рельеф по дороге
+    float wantVx = constrain(dx * 0.45f, -8.0f, 8.0f);
+    float lean = constrain((wantVx - vx) * 0.07f - wind * 0.09f, -0.30f, 0.30f) - (ang + om * 0.35f);
+    float wantVy = fabsf(dx) < 5 ? constrain((ground[pad->node] - 5 - y) * 0.5f, 3.0f, 9.0f) : y + 12 > top ? -4.0f : 1.0f;
+    bool lift = vy > wantVy;
+    me.down = p == 0 ? (lift && lean < 0.09f) || lean < -0.09f : (lift && lean > -0.09f) || lean > 0.09f;
+    return me.down;
+  }
+
 private:
   enum class Ph : uint8_t { Fly, Landed, Crashed, Leave };
   struct Pad { uint8_t node, width; bool done; };            // от узла node, width отрезков

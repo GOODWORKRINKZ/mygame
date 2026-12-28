@@ -44,6 +44,16 @@ void vspan(uint8_t* buf, int x, int y0, int y1, int level) {
   }
 }
 
+void hspan(uint8_t* buf, int y, int x0, int x1, int level) {
+  if (y < 0 || y >= OLED_HEIGHT) return;
+  if (x0 < 0) x0 = 0;
+  if (x1 > OLED_WIDTH - 1) x1 = OLED_WIDTH - 1;
+  uint8_t* row = buf + (y / 8) * OLED_WIDTH;
+  const uint8_t bit = (uint8_t)(1 << (y & 7));
+  const uint8_t* cell = BAYER[y & 3];
+  for (int x = x0; x <= x1; x++) row[x] = level > cell[x & 3] ? (uint8_t)(row[x] | bit) : (uint8_t)(row[x] & ~bit);
+}
+
 void pixel(uint8_t* buf, int x, int y) {
   if (x < 0 || x >= OLED_WIDTH || y < 0 || y >= OLED_HEIGHT) return;
   buf[(y / 8) * OLED_WIDTH + x] |= (uint8_t)(1 << (y & 7));
